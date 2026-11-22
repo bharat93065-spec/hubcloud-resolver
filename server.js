@@ -357,7 +357,15 @@ app.get("/stream", async (req, res) => {
   res.setHeader("Content-Type", "video/mp4");
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "*");
+  res.setHeader("Access-Control-Expose-Headers", "X-Video-Duration");
   res.setHeader("Cache-Control", "no-cache");
+
+  if (req.query.duration) {
+    const dVal = parseFloat(req.query.duration);
+    if (dVal > 0 && isFinite(dVal)) {
+      res.setHeader("X-Video-Duration", dVal.toFixed(2));
+    }
+  }
 
   let proc = null;
   let nodeStream = null;
@@ -388,7 +396,7 @@ app.get("/stream", async (req, res) => {
 
     const args = [
       "-hide_banner",
-      "-loglevel", "error",
+      "-loglevel", "info",
       "-threads", "1",
       "-fflags", "nobuffer",
       "-analyzeduration", "1000000",
@@ -430,8 +438,29 @@ app.get("/stream", async (req, res) => {
 
     proc.stdout.pipe(res);
 
+    let durationParsed = false;
+    let stderrAcc = "";
     proc.stderr.on("data", (d) => {
-      console.warn("[ffmpeg stderr]:", d.toString().slice(0, 200));
+      const text = d.toString();
+      if (!durationParsed && !res.headersSent) {
+        stderrAcc += text;
+        const m = stderrAcc.match(/Duration:\s*(\d+):(\d+):(\d+\.?\d*)/);
+        if (m) {
+          const h = parseFloat(m[1]);
+          const mi = parseFloat(m[2]);
+          const s = parseFloat(m[3]);
+          const total = h * 3600 + mi * 60 + s;
+          if (total > 0) {
+            durationParsed = true;
+            try {
+              res.setHeader("X-Video-Duration", total.toFixed(2));
+            } catch {}
+          }
+        }
+      }
+      if (text.includes("error") || text.includes("Error") || text.includes("fatal")) {
+        console.warn("[ffmpeg stderr]:", text.slice(0, 200));
+      }
     });
 
     proc.on("error", (err) => {
