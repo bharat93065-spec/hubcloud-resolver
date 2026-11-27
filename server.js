@@ -284,8 +284,8 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
           if (directUrl) {
             streams.push({
               id: "hubcloud-1080p",
-              name: "MOON [1080p] · Dual Audio Direct",
-              server: "MOON",
+              name: "HubCloud [1080p] · Dual Audio Direct",
+              server: "hubcloud",
               language: "hi",
               languageName: "Hindi + English Dual",
               quality: "1080p",
@@ -394,6 +394,13 @@ app.get("/stream", async (req, res) => {
       return res.status(502).send("Upstream returned " + upstream.status);
     }
 
+    const isHevc =
+      req.query.hevc === "1" ||
+      req.query.codec === "hvc1" ||
+      req.query.codec === "hevc" ||
+      (req.query.quality && req.query.quality.includes("4K")) ||
+      (targetUrl && (targetUrl.toLowerCase().includes("4k") || targetUrl.toLowerCase().includes("2160")));
+
     const args = [
       "-hide_banner",
       "-loglevel", "info",
@@ -403,14 +410,20 @@ app.get("/stream", async (req, res) => {
       "-probesize", "1000000",
       "-i", "pipe:0",
       "-c:v", "copy",
-      "-tag:v", "hvc1",
+    ];
+
+    if (isHevc) {
+      args.push("-tag:v", "hvc1");
+    }
+
+    args.push(
       "-c:a", "aac",
       "-b:a", "128k",
       "-ac", "2",
       "-movflags", "frag_keyframe+empty_moov+default_base_moof",
       "-f", "mp4",
-      "pipe:1",
-    ];
+      "pipe:1"
+    );
 
     proc = spawn(ffmpegPath, args);
 
