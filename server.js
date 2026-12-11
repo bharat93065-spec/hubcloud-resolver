@@ -574,6 +574,53 @@ app.get("/health", (req, res) => {
 
 app.get("/debug", async (req, res) => {
   try {
+    if (req.query.downBytes) {
+      const total = Math.min(25 * 1024 * 1024, Math.max(1024, Number(req.query.downBytes) || 8 * 1024 * 1024));
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Cache-Control", "no-store");
+      const chunk = Buffer.alloc(64 * 1024, 0x41);
+      let sent = 0;
+      const writeMore = () => {
+        while (sent < total) {
+          const toWrite = Math.min(chunk.length, total - sent);
+          const ok = res.write(toWrite === chunk.length ? chunk : chunk.subarray(0, toWrite));
+          sent += toWrite;
+          if (!ok) {
+            res.once("drain", writeMore);
+            return;
+          }
+        }
+        res.end();
+      };
+      writeMore();
+      return;
+    }
+
+    if (req.query.pullUrl) {
+      const target = String(req.query.pullUrl);
+      const t0 = Date.now();
+      let bytes = 0;
+      let status = 0;
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 5000);
+        const r = await fetch(target, { headers: { "User-Agent": UA }, signal: ctrl.signal });
+        status = r.status;
+        if (r.body) {
+          for await (const ch of r.body) {
+            bytes += ch.length;
+            if (Date.now() - t0 >= 4500) {
+              ctrl.abort();
+              break;
+            }
+          }
+        }
+        clearTimeout(timer);
+      } catch {}
+      const sec = Math.max(0.1, (Date.now() - t0) / 1000);
+      return res.json({ status, bytes, sec: Number(sec.toFixed(2)), mbps: Number(((bytes * 8) / sec / 1e6).toFixed(2)) });
+    }
+
     let exists = false;
     if (ffmpegPath && fs.existsSync(ffmpegPath)) {
       exists = true;
