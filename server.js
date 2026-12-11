@@ -17,10 +17,27 @@ if (!ffmpegPath) {
 }
 
 const app = express();
+app.set("trust proxy", 1);
 app.use(cors());
 
 const PORT = process.env.PORT || 3000;
-const FOURK_HOST = "https://4khdhub.one";
+const FALLBACK_FOURK_HOST = "https://4khdhub.one";
+const DOMAINS_JSON_URL = "https://cdn.jsdelivr.net/gh/phisher98/TVVVV@main/domains.json";
+let domainCache = { url: FALLBACK_FOURK_HOST, ts: 0 };
+
+async function getFourKHost() {
+  if (Date.now() - domainCache.ts < 3600 * 1000) return domainCache.url;
+  try {
+    const r = await fetch(DOMAINS_JSON_URL, { signal: AbortSignal.timeout(3000) });
+    if (r.ok) {
+      const data = await r.json();
+      if (data && data["4khdhub"]) {
+        domainCache = { url: String(data["4khdhub"]).replace(/\/+$/, ""), ts: Date.now() };
+      }
+    }
+  } catch {}
+  return domainCache.url;
+}
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const FOURK_HEADERS = {
   "User-Agent": UA,
@@ -62,33 +79,54 @@ function resolveRedirectUrl(html) {
 
 async function resolveDriveToDirect(driveUrl) {
   try {
-    const hcRes = await fetch(driveUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
+    const normDriveUrl = driveUrl.replace(/hubcloud\.(ink|dad|cx|lol|top|rocks|site|buzz)/gi, "hubcloud.ist");
+    const hcRes = await fetch(normDriveUrl, { headers: { Referer: normDriveUrl, ...FOURK_HEADERS }, signal: AbortSignal.timeout(6000) });
     if (!hcRes.ok) return null;
     const hcHtml = await hcRes.text();
-    const phpMatch = hcHtml.match(/var\s+url\s*=\s*['"]([^'"]*hubcloud\.php[^'"]*)['"]/i) ||
+    const phpMatch = hcHtml.match(/var\s+url\s*=\s*['"]([^'"]+)['"]/i) ||
                      hcHtml.match(/<a\s+[^>]*id=['"]download['"][^>]*href=['"]([^"']+)['"]/i);
     if (!phpMatch) return null;
 
-    const phpUrl = phpMatch[1].startsWith("http") ? phpMatch[1] : `https://${new URL(driveUrl).host}/${phpMatch[1].replace(/^\/+/, "")}`;
+    let phpUrl = phpMatch[1].startsWith("http")
+      ? phpMatch[1]
+      : `https://${new URL(normDriveUrl).host}/${phpMatch[1].replace(/^\/+/, "")}`;
+    phpUrl = phpUrl.replace(/hubcloud\.(ink|dad|cx|lol|top|rocks|site|buzz)/gi, "hubcloud.ist");
+
     const phpRes = await fetch(phpUrl, {
-      headers: { Referer: driveUrl, ...FOURK_HEADERS },
+      headers: { Referer: normDriveUrl, ...FOURK_HEADERS },
       signal: AbortSignal.timeout(6000),
     });
     if (!phpRes.ok) return null;
     const phpHtml = await phpRes.text();
 
     const genLinks = [...phpHtml.matchAll(/<a\s+[^>]*href=['"]([^"']+)['"][^>]*>(.*?)<\/a>/gis)].map((m) => ({
-      href: m[1],
+      href: m[1].replace(/&amp;/g, "&"),
       text: m[2].replace(/<[^>]+>/g, "").trim(),
-    }));
+    })).filter((l) => l.href && !l.href.startsWith("#") && !l.href.includes("telegram") && !l.href.includes("gamerxyt.com"));
 
-    // 1. Prefer 10Gbps Pixel / Google direct stream
+    // 1. Direct Cloudflare R2 / Download File / FSL / PixelServer (fast, no redirect loop)
+    const directR2 = genLinks.find(
+      (l) =>
+        l.href.includes("cloudflarestorage") ||
+        l.href.includes("r2.dev") ||
+        l.text.includes("Download File") ||
+        l.text.includes("PixelServer") ||
+        l.text.includes("FSL")
+    );
+    if (directR2) {
+      if (directR2.href.includes("pixeldrain.com/u/")) {
+        return directR2.href.replace("pixeldrain.com/u/", "pixeldrain.com/api/file/");
+      }
+      return directR2.href;
+    }
+
+    // 2. 10Gbps Pixel / Google direct redirect stream
     const worker10G = genLinks.find(
       (l) => l.href.includes("pixel.hubcloud") || l.href.includes("gpdl.hubcloud") || l.text.includes("10Gbps")
     );
     if (worker10G) {
       try {
-        const rawUrl = worker10G.href.replace(/&amp;/g, "&");
+        const rawUrl = worker10G.href;
         const r1 = await fetch(rawUrl, {
           redirect: "manual",
           headers: { Referer: phpUrl, ...FOURK_HEADERS },
@@ -123,13 +161,13 @@ async function resolveDriveToDirect(driveUrl) {
       }
     }
 
-    // 2. Direct workers.dev file
+    // 3. Direct workers.dev file
     const workerDirect = genLinks.find(
       (l) => l.href.includes(".workers.dev") && (l.href.includes(".mkv") || l.href.includes(".mp4"))
     );
     if (workerDirect) return workerDirect.href;
 
-    // 3. PixelDrain file
+    // 4. PixelDrain file
     const pxl = genLinks.find((l) => l.href.includes("pixeldrain"));
     if (pxl) return pxl.href.replace("/u/", "/api/file/");
 
@@ -145,8 +183,7 @@ async function resolveProtectorToDrive(targetUrl) {
     const redRes = await fetch(targetUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
     if (!redRes.ok) return null;
     const redHtml = await redRes.text();
-    const resolved = resolveRedirectUrl(redHtml);
-    if (!resolved) return null;
+    const resolved = resolveRedirectUrl(redHtml) || targetUrl;
     if (resolved.includes("hubcloud.") && resolved.includes("/drive/")) return resolved;
 
     // Intermediate hblinks/hubdrive page
@@ -163,33 +200,68 @@ async function resolveProtectorToDrive(targetUrl) {
 async function resolve4kHubStreams({ title, year, type = "movie", season = 1, episode = 1 }) {
   const streams = [];
   try {
+    const hostBase = await getFourKHost();
     const cleanTitle = title.replace(/[:!?\-]/g, " ").replace(/\s+/g, " ").trim();
-    const searchUrl = `${FOURK_HOST}/?s=${encodeURIComponent(cleanTitle)}`;
+    const queryStr = year ? `${cleanTitle} ${year}` : cleanTitle;
+    const searchUrl = `${hostBase}/?s=${encodeURIComponent(queryStr)}`;
     const sRes = await fetch(searchUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
     if (!sRes.ok) return streams;
     const sHtml = await sRes.text();
 
-    const linkMatches = [...sHtml.matchAll(/<a\s+[^>]*href=['"]([^"']+)['"][^>]*>(.*?)<\/a>/gis)]
-      .map((m) => ({
-        href: m[1],
-        text: m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
-      }))
-      .filter((l) =>
-        (type === "tv" ? l.href.includes("series") : l.href.includes("movie")) &&
-        !l.href.includes("/category/") &&
-        !l.href.includes("/tag/")
-      );
-
-    if (!linkMatches.length) return streams;
-
-    let matched = linkMatches[0];
-    if (year) {
-      const yMatch = linkMatches.find((l) => l.text.includes(String(year)));
-      if (yMatch) matched = yMatch;
+    // Parse 4KHDHub .movie-card results cleanly, fallback to generic movie/series links
+    const targetFormat = type === "tv" ? "Series" : "Movies";
+    const cardChunks = sHtml.split(/class=['"][^'"]*movie-card[^'"]*['"]/i);
+    const cards = [];
+    for (let i = 1; i < cardChunks.length; i++) {
+      const prefix = cardChunks[i - 1].slice(-180);
+      const hrefMatch = prefix.match(/href=['"]([^"']+)['"][^>]*$/i) || cardChunks[i].slice(0, 120).match(/href=['"]([^"']+)['"]/i);
+      const body = cardChunks[i].slice(0, 1500);
+      const titleM = body.match(/movie-card-title[^>]*>([\s\S]*?)<\//i);
+      const metaM = body.match(/movie-card-meta[^>]*>([\s\S]*?)<\//i);
+      const fmtM = body.match(/movie-card-format[^>]*>([\s\S]*?)<\//i);
+      if (!hrefMatch) continue;
+      cards.push({
+        href: hrefMatch[1],
+        text: (titleM ? titleM[1] : "").replace(/<[^>]+>/g, " ").trim(),
+        meta: (metaM ? metaM[1] : "").replace(/<[^>]+>/g, " ").trim(),
+        format: (fmtM ? fmtM[1] : "").replace(/<[^>]+>/g, " ").trim(),
+      });
     }
+
+    let matched = null;
+    if (cards.length > 0) {
+      const formatCards = cards.filter((c) => !c.format || c.format.toLowerCase().includes(targetFormat.toLowerCase()));
+      const pool = formatCards.length > 0 ? formatCards : cards;
+      if (year) {
+        matched = pool.find((c) => {
+          const cy = parseInt(c.meta, 10);
+          return !isNaN(cy) && Math.abs(cy - Number(year)) <= 1;
+        });
+      }
+      if (!matched) matched = pool[0];
+    }
+
+    if (!matched) {
+      const linkMatches = [...sHtml.matchAll(/<a\s+[^>]*href=['"]([^"']+)['"][^>]*>(.*?)<\/a>/gis)]
+        .map((m) => ({
+          href: m[1],
+          text: m[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim(),
+        }))
+        .filter((l) =>
+          (type === "tv" ? l.href.includes("series") : l.href.includes("movie")) &&
+          !l.href.includes("/category/") &&
+          !l.href.includes("/tag/")
+        );
+      if (linkMatches.length > 0) {
+        matched = (year && linkMatches.find((l) => l.text.includes(String(year)))) || linkMatches[0];
+      }
+    }
+
+    if (!matched) return streams;
+
     const postUrl = matched.href.startsWith("http")
       ? matched.href
-      : `${FOURK_HOST}${matched.href.startsWith("/") ? "" : "/"}${matched.href}`;
+      : `${hostBase}${matched.href.startsWith("/") ? "" : "/"}${matched.href}`;
 
     const postRes = await fetch(postUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
     if (!postRes.ok) return streams;
@@ -202,8 +274,8 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
       for (const pat of patterns) {
         const idx = postHtml.indexOf(pat);
         if (idx !== -1) {
-          const chunk = postHtml.substring(idx, idx + 1400);
-          const m = chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|gadgetsweb)[^'"\s>]*)['"]/i);
+          const chunk = postHtml.substring(idx, idx + 1600);
+          const m = chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|hubdrive|gadgetsweb)[^'"\s>]*)['"]/i);
           if (m) {
             targetRedirectUrl = m[1];
             break;
@@ -232,20 +304,21 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
         }
       }
     } else {
-      // Movie: Parse sections by file-title
-      const parts = postHtml.split(/class=['"]file-title['"][^>]*>/i);
+      // Movie: Parse .download-item blocks (or file-title fallback)
+      const parts = postHtml.split(/class=['"][^'"]*(?:download-item|file-title)[^'"]*['"][^>]*>/i);
       let fourKLink = null;
       let tenEightyLink = null;
 
       for (let i = 1; i < parts.length; i++) {
-        const fileTitle = parts[i].split("</")[0].trim();
-        const chunk = parts[i].substring(0, 2500);
-        const m = chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|gadgetsweb)[^'"\s>]*)['"][^>]*>[\s\S]*?HubCloud/i) ||
-                  chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|gadgetsweb)[^'"\s>]*)['"]/i);
+        const chunk = parts[i].substring(0, 2800);
+        const titleM = chunk.match(/(?:file-title[^>]*>)?([^<]{6,180})/i);
+        const fileTitle = (titleM ? titleM[1] : "").replace(/\s+/g, " ").trim();
+        const m = chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|hubdrive|gadgetsweb|hblinks)[^'"\s>]*)['"][^>]*>[\s\S]*?(?:HubCloud|HubDrive)/i) ||
+                  chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|hubdrive|gadgetsweb|hblinks)[^'"\s>]*)['"]/i);
         if (!m) continue;
 
-        const is4K = /2160p|4k\b/i.test(fileTitle);
-        const is1080 = /1080p/i.test(fileTitle);
+        const is4K = /2160p|\b4k\b/i.test(fileTitle + " " + chunk.slice(0, 500));
+        const is1080 = /1080p/i.test(fileTitle + " " + chunk.slice(0, 500));
 
         if (is4K && !fourKLink) {
           fourKLink = { title: fileTitle, url: m[1] };
