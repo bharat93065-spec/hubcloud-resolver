@@ -2,6 +2,24 @@ const express = require("express");
 const cors = require("cors");
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
+const path = require("path");
+
+// Load local .env if present (persists config reliably across PM2 restarts/reboots)
+try {
+  const envPath = path.join(__dirname, ".env");
+  if (fs.existsSync(envPath)) {
+    for (const rawLine of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq > 0) {
+        const key = line.slice(0, eq).trim();
+        const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+        if (!process.env[key]) process.env[key] = val;
+      }
+    }
+  }
+} catch {}
 
 let ffmpegPath = null;
 try {
@@ -82,12 +100,17 @@ function resolveRedirectUrl(html) {
 
 let protectorDispatcher = null;
 let undiciFetch = null;
-if (process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY) {
+let proxyInitErr = null;
+let proxyHost = null;
+const rawProxyUrl = process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY;
+if (rawProxyUrl) {
   try {
+    try { proxyHost = new URL(rawProxyUrl).host; } catch {}
     const undici = require("undici");
     undiciFetch = undici.fetch;
-    protectorDispatcher = new undici.ProxyAgent(process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY);
+    protectorDispatcher = new undici.ProxyAgent(rawProxyUrl);
   } catch (e) {
+    proxyInitErr = e.message;
     console.warn("Failed to init PROTECTOR_PROXY:", e.message);
   }
 }
@@ -575,6 +598,8 @@ app.get("/debug", async (req, res) => {
       version: versionRun?.stdout ? versionRun.stdout.toString().split("\n")[0] : null,
       spawnError: versionRun?.error ? versionRun.error.message : null,
       hasProxy: Boolean(protectorDispatcher),
+      proxyHost,
+      proxyInitErr,
       solverPing,
       solverTest,
       urlTest,
