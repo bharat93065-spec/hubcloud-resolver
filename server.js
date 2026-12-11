@@ -23,7 +23,10 @@ app.use(cors());
 const PORT = process.env.PORT || 3000;
 const FALLBACK_FOURK_HOST = "https://4khdhub.one";
 const DOMAINS_JSON_URL = "https://cdn.jsdelivr.net/gh/phisher98/TVVVV@main/domains.json";
+const SOLVER_URL = process.env.BYPARR_URL || process.env.FLARESOLVERR_URL || "http://127.0.0.1:8191/v1";
 let domainCache = { url: FALLBACK_FOURK_HOST, ts: 0 };
+const clearanceCache = new Map(); // hostname -> { cookie, ua, ts }
+const resolveCache = new Map(); // cacheKey -> { streams, ts }
 
 async function getFourKHost() {
   if (Date.now() - domainCache.ts < 3600 * 1000) return domainCache.url;
@@ -77,12 +80,71 @@ function resolveRedirectUrl(html) {
   return null;
 }
 
-async function resolveDriveToDirect(driveUrl) {
+async function fetchTextSmart(url, headers = {}, timeoutMs = 6000, trace = null) {
+  let host = "";
   try {
-    const normDriveUrl = driveUrl.replace(/hubcloud\.(ink|dad|cx|lol|top|rocks|site|buzz)/gi, "hubcloud.ist");
-    const hcRes = await fetch(normDriveUrl, { headers: { Referer: normDriveUrl, ...FOURK_HEADERS }, signal: AbortSignal.timeout(6000) });
-    if (!hcRes.ok) return null;
-    const hcHtml = await hcRes.text();
+    host = new URL(url).hostname.toLowerCase();
+  } catch {}
+  const cached = host ? clearanceCache.get(host) : null;
+  const reqHeaders = { ...FOURK_HEADERS, ...headers };
+  if (cached && Date.now() - cached.ts < 20 * 60 * 1000) {
+    if (cached.cookie) reqHeaders["Cookie"] = cached.cookie;
+    if (cached.ua) reqHeaders["User-Agent"] = cached.ua;
+  }
+
+  let resStatus = 0;
+  let cfHeader = null;
+  try {
+    const r = await fetch(url, { headers: reqHeaders, signal: AbortSignal.timeout(timeoutMs) });
+    resStatus = r.status;
+    cfHeader = r.headers.get("cf-mitigated");
+    if (r.ok) {
+      const html = await r.text();
+      if (!cfHeader && !html.includes("Just a moment...")) {
+        if (trace) trace.push({ url: url.slice(0, 80), status: r.status, via: "direct" });
+        return { ok: true, status: r.status, html };
+      }
+    }
+  } catch (e) {
+    if (trace) trace.push({ url: url.slice(0, 80), error: e.message, via: "direct" });
+  }
+
+  // Fallback to local Byparr / FlareSolverr if installed on port 8191
+  try {
+    const sRes = await fetch(SOLVER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cmd: "request.get", url, maxTimeout: 25000 }),
+      signal: AbortSignal.timeout(28000),
+    });
+    if (sRes.ok) {
+      const data = await sRes.json();
+      const sol = data?.solution;
+      if (sol?.response && (!sol.status || sol.status < 400)) {
+        const cookieStr = Array.isArray(sol.cookies)
+          ? sol.cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+          : "";
+        if (host && cookieStr) {
+          clearanceCache.set(host, { cookie: cookieStr, ua: sol.userAgent || UA, ts: Date.now() });
+        }
+        if (trace) trace.push({ url: url.slice(0, 80), status: sol.status || 200, via: "solver" });
+        return { ok: true, status: sol.status || 200, html: sol.response };
+      }
+    }
+  } catch (e) {
+    if (trace) trace.push({ url: url.slice(0, 80), status: resStatus, cf: cfHeader, solverErr: e.message });
+  }
+
+  if (trace) trace.push({ url: url.slice(0, 80), status: resStatus, cf: cfHeader, via: "failed" });
+  return { ok: false, status: resStatus, html: "" };
+}
+
+async function resolveDriveToDirect(driveUrl, trace = null) {
+  try {
+    const normDriveUrl = driveUrl.replace(/hubcloud\.(ink|dad|cx|lol|top|rocks|site|buzz|ist)/gi, "hubcloud.mov");
+    const hc = await fetchTextSmart(normDriveUrl, { Referer: normDriveUrl }, 6000, trace);
+    if (!hc.ok) return null;
+    const hcHtml = hc.html;
     const phpMatch = hcHtml.match(/var\s+url\s*=\s*['"]([^'"]+)['"]/i) ||
                      hcHtml.match(/<a\s+[^>]*id=['"]download['"][^>]*href=['"]([^"']+)['"]/i);
     if (!phpMatch) return null;
@@ -90,14 +152,11 @@ async function resolveDriveToDirect(driveUrl) {
     let phpUrl = phpMatch[1].startsWith("http")
       ? phpMatch[1]
       : `https://${new URL(normDriveUrl).host}/${phpMatch[1].replace(/^\/+/, "")}`;
-    phpUrl = phpUrl.replace(/hubcloud\.(ink|dad|cx|lol|top|rocks|site|buzz)/gi, "hubcloud.ist");
+    phpUrl = phpUrl.replace(/hubcloud\.(ink|dad|cx|lol|top|rocks|site|buzz|ist)/gi, "hubcloud.mov");
 
-    const phpRes = await fetch(phpUrl, {
-      headers: { Referer: normDriveUrl, ...FOURK_HEADERS },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!phpRes.ok) return null;
-    const phpHtml = await phpRes.text();
+    const php = await fetchTextSmart(phpUrl, { Referer: normDriveUrl }, 6000, trace);
+    if (!php.ok) return null;
+    const phpHtml = php.html;
 
     const genLinks = [...phpHtml.matchAll(/<a\s+[^>]*href=['"]([^"']+)['"][^>]*>(.*?)<\/a>/gis)].map((m) => ({
       href: m[1].replace(/&amp;/g, "&"),
@@ -177,36 +236,41 @@ async function resolveDriveToDirect(driveUrl) {
   }
 }
 
-async function resolveProtectorToDrive(targetUrl) {
+async function resolveProtectorToDrive(targetUrl, trace = null) {
   if (targetUrl.includes("hubcloud.") && targetUrl.includes("/drive/")) return targetUrl;
   try {
-    const redRes = await fetch(targetUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
-    if (!redRes.ok) return null;
-    const redHtml = await redRes.text();
-    const resolved = resolveRedirectUrl(redHtml) || targetUrl;
+    const red = await fetchTextSmart(targetUrl, {}, 6000, trace);
+    if (!red.ok) return null;
+    const resolved = resolveRedirectUrl(red.html) || targetUrl;
     if (resolved.includes("hubcloud.") && resolved.includes("/drive/")) return resolved;
 
     // Intermediate hblinks/hubdrive page
-    const hRes = await fetch(resolved, { headers: { Referer: targetUrl, ...FOURK_HEADERS }, signal: AbortSignal.timeout(6000) });
-    if (hRes.ok) {
-      const hHtml = await hRes.text();
-      const m = hHtml.match(/href=['"](https?:\/\/[^'"\s>]*(?:hubcloud|hubdrive)\.[^'"\s>]*\/drive\/[^'"\s>]+)['"]/i);
+    const h = await fetchTextSmart(resolved, { Referer: targetUrl }, 6000, trace);
+    if (h.ok) {
+      const m = h.html.match(/href=['"](https?:\/\/[^'"\s>]*(?:hubcloud|hubdrive)\.[^'"\s>]*\/drive\/[^'"\s>]+)['"]/i);
       if (m) return m[1];
     }
   } catch {}
   return null;
 }
 
-async function resolve4kHubStreams({ title, year, type = "movie", season = 1, episode = 1 }) {
+async function resolve4kHubStreams({ title, year, type = "movie", season = 1, episode = 1, trace = null }) {
+  const cacheKey = `${type}:${String(title).toLowerCase()}:${year || ""}:${season}:${episode}`;
+  const cached = resolveCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < 60 * 60 * 1000) {
+    if (trace) trace.push({ cache: "hit", count: cached.streams.length });
+    return cached.streams;
+  }
+
   const streams = [];
   try {
     const hostBase = await getFourKHost();
     const cleanTitle = title.replace(/[:!?\-]/g, " ").replace(/\s+/g, " ").trim();
     const queryStr = year ? `${cleanTitle} ${year}` : cleanTitle;
     const searchUrl = `${hostBase}/?s=${encodeURIComponent(queryStr)}`;
-    const sRes = await fetch(searchUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
+    const sRes = await fetchTextSmart(searchUrl, {}, 6000, trace);
     if (!sRes.ok) return streams;
-    const sHtml = await sRes.text();
+    const sHtml = sRes.html;
 
     // Parse 4KHDHub .movie-card results cleanly, fallback to generic movie/series links
     const targetFormat = type === "tv" ? "Series" : "Movies";
@@ -263,9 +327,9 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
       ? matched.href
       : `${hostBase}${matched.href.startsWith("/") ? "" : "/"}${matched.href}`;
 
-    const postRes = await fetch(postUrl, { headers: FOURK_HEADERS, signal: AbortSignal.timeout(6000) });
+    const postRes = await fetchTextSmart(postUrl, {}, 6000, trace);
     if (!postRes.ok) return streams;
-    const postHtml = await postRes.text();
+    const postHtml = postRes.html;
 
     if (type === "tv") {
       const epNum = String(episode).padStart(2, "0");
@@ -283,9 +347,9 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
         }
       }
       if (targetRedirectUrl) {
-        const driveUrl = await resolveProtectorToDrive(targetRedirectUrl);
+        const driveUrl = await resolveProtectorToDrive(targetRedirectUrl, trace);
         if (driveUrl) {
-          const directUrl = await resolveDriveToDirect(driveUrl);
+          const directUrl = await resolveDriveToDirect(driveUrl, trace);
           if (directUrl) {
             streams.push({
               id: "hubcloud-tv-direct",
@@ -329,9 +393,9 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
       }
 
       if (fourKLink) {
-        const driveUrl = await resolveProtectorToDrive(fourKLink.url);
+        const driveUrl = await resolveProtectorToDrive(fourKLink.url, trace);
         if (driveUrl) {
-          const directUrl = await resolveDriveToDirect(driveUrl);
+          const directUrl = await resolveDriveToDirect(driveUrl, trace);
           if (directUrl) {
             streams.push({
               id: "hubcloud-4k",
@@ -351,9 +415,9 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
       }
 
       if (tenEightyLink) {
-        const driveUrl = await resolveProtectorToDrive(tenEightyLink.url);
+        const driveUrl = await resolveProtectorToDrive(tenEightyLink.url, trace);
         if (driveUrl) {
-          const directUrl = await resolveDriveToDirect(driveUrl);
+          const directUrl = await resolveDriveToDirect(driveUrl, trace);
           if (directUrl) {
             streams.push({
               id: "hubcloud-1080p",
@@ -371,6 +435,9 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
           }
         }
       }
+    }
+    if (streams.length > 0) {
+      resolveCache.set(cacheKey, { streams, ts: Date.now() });
     }
   } catch (err) {
     console.warn("resolve4kHubStreams error:", err);
@@ -566,11 +633,12 @@ app.get("/stream", async (req, res) => {
 });
 
 app.get("/resolve", async (req, res) => {
-  const { title, year, type = "movie", season = 1, episode = 1 } = req.query;
+  const { title, year, type = "movie", season = 1, episode = 1, debug } = req.query;
   if (!title) {
     return res.status(400).json({ ok: false, error: "Missing title parameter" });
   }
 
+  const trace = debug === "1" ? [] : null;
   try {
     const streams = await resolve4kHubStreams({
       title: String(title),
@@ -578,6 +646,7 @@ app.get("/resolve", async (req, res) => {
       type: String(type),
       season: Number(season) || 1,
       episode: Number(episode) || 1,
+      trace,
     });
 
     const host = req.get("host") || "hubcloud-resolver.onrender.com";
@@ -597,7 +666,11 @@ app.get("/resolve", async (req, res) => {
       return s;
     });
 
-    return res.json({ ok: formattedStreams.length > 0, streams: formattedStreams });
+    return res.json({
+      ok: formattedStreams.length > 0,
+      streams: formattedStreams,
+      ...(trace ? { trace } : {}),
+    });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err?.message || String(err) });
   }
