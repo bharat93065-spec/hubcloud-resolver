@@ -81,11 +81,15 @@ function resolveRedirectUrl(html) {
 }
 
 let protectorDispatcher = null;
+let undiciFetch = null;
 if (process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY) {
   try {
-    const { ProxyAgent } = require("undici");
-    protectorDispatcher = new ProxyAgent(process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY);
-  } catch {}
+    const undici = require("undici");
+    undiciFetch = undici.fetch;
+    protectorDispatcher = new undici.ProxyAgent(process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY);
+  } catch (e) {
+    console.warn("Failed to init PROTECTOR_PROXY:", e.message);
+  }
 }
 
 async function fetchTextSmart(url, headers = {}, timeoutMs = 6000, trace = null) {
@@ -102,23 +106,55 @@ async function fetchTextSmart(url, headers = {}, timeoutMs = 6000, trace = null)
 
   let resStatus = 0;
   let cfHeader = null;
-  try {
-    const fetchOpts = { headers: reqHeaders, signal: AbortSignal.timeout(timeoutMs) };
-    if (protectorDispatcher && /greenmotors|hubdrive|gadgetsweb|hblinks/i.test(host)) {
-      fetchOpts.dispatcher = protectorDispatcher;
-    }
-    const r = await fetch(url, fetchOpts);
-    resStatus = r.status;
-    cfHeader = r.headers.get("cf-mitigated");
-    if (r.ok) {
-      const html = await r.text();
-      if (!cfHeader && !html.includes("Just a moment...")) {
-        if (trace) trace.push({ url: url.slice(0, 80), status: r.status, via: fetchOpts.dispatcher ? "proxy" : "direct" });
-        return { ok: true, status: r.status, html };
+  const preferProxy = Boolean(protectorDispatcher && undiciFetch && /greenmotors|hubdrive|gadgetsweb|hblinks/i.test(host));
+  const attempts = preferProxy ? 2 : 1;
+
+  for (let i = 0; i < attempts; i++) {
+    const useProxy = preferProxy;
+    try {
+      const doFetch = useProxy ? undiciFetch : fetch;
+      const fetchOpts = {
+        headers: reqHeaders,
+        redirect: "follow",
+        signal: AbortSignal.timeout(useProxy ? Math.max(timeoutMs, 10000) : timeoutMs),
+        ...(useProxy ? { dispatcher: protectorDispatcher } : {}),
+      };
+      const r = await doFetch(url, fetchOpts);
+      resStatus = r.status;
+      cfHeader = r.headers.get("cf-mitigated");
+      if (r.ok) {
+        const html = await r.text();
+        if (!cfHeader && !html.includes("Just a moment...")) {
+          if (trace) trace.push({ url: url.slice(0, 80), status: r.status, via: useProxy ? "proxy" : "direct" });
+          return { ok: true, status: r.status, html };
+        }
       }
+    } catch (e) {
+      if (trace) trace.push({ url: url.slice(0, 80), error: e.message, via: useProxy ? "proxy" : "direct" });
     }
-  } catch (e) {
-    if (trace) trace.push({ url: url.slice(0, 80), error: e.message, via: "direct" });
+  }
+
+  // If direct request got Cloudflare-challenged and proxy is available, retry once via proxy
+  if (!preferProxy && protectorDispatcher && undiciFetch && (resStatus === 403 || cfHeader)) {
+    try {
+      const r = await undiciFetch(url, {
+        headers: reqHeaders,
+        redirect: "follow",
+        dispatcher: protectorDispatcher,
+        signal: AbortSignal.timeout(10000),
+      });
+      resStatus = r.status;
+      cfHeader = r.headers.get("cf-mitigated");
+      if (r.ok) {
+        const html = await r.text();
+        if (!cfHeader && !html.includes("Just a moment...")) {
+          if (trace) trace.push({ url: url.slice(0, 80), status: r.status, via: "proxy-fallback" });
+          return { ok: true, status: r.status, html };
+        }
+      }
+    } catch (e) {
+      if (trace) trace.push({ url: url.slice(0, 80), error: e.message, via: "proxy-fallback" });
+    }
   }
 
   // Avoid retrying Byparr in the same resolve call if it already failed recently
