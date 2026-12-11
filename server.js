@@ -3,6 +3,8 @@ const cors = require("cors");
 const { spawn, spawnSync, execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const http = require("http");
+const https = require("https");
 
 // Load local .env if present (persists config reliably across PM2 restarts/reboots)
 try {
@@ -483,8 +485,9 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
       }
     } else {
       // Movie: Parse .download-item blocks (or file-title fallback)
+      // Prefer lighter 2160p WEB-DL / non-REMUX encodes over 50+ GB BluRay REMUX for smooth streaming
       const parts = postHtml.split(/class=['"][^'"]*(?:download-item|file-title)[^'"]*['"][^>]*>/i);
-      let fourKLink = null;
+      const fourKCandidates = [];
       let tenEightyLink = null;
 
       for (let i = 1; i < parts.length; i++) {
@@ -495,16 +498,22 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
                   chunk.match(/href=['"](https?:\/\/[^'"\s>]*(?:greenmotors|hubcloud|hubdrive|gadgetsweb|hblinks)[^'"\s>]*)['"]/i);
         if (!m) continue;
 
-        const is4K = /2160p|\b4k\b/i.test(fileTitle + " " + chunk.slice(0, 500));
-        const is1080 = /1080p/i.test(fileTitle + " " + chunk.slice(0, 500));
+        const fullLabel = fileTitle + " " + chunk.slice(0, 500);
+        const is4K = /2160p|\b4k\b/i.test(fullLabel);
+        const is1080 = /1080p/i.test(fullLabel);
 
-        if (is4K && !fourKLink) {
-          fourKLink = { title: fileTitle, url: m[1] };
+        if (is4K) {
+          const isRemux = /\bremux\b/i.test(fullLabel);
+          const isWebDl = /web-?dl|webrip/i.test(fullLabel);
+          const rank = isWebDl && !isRemux ? 0 : (!isRemux ? 1 : 2);
+          fourKCandidates.push({ title: fileTitle, url: m[1], rank });
         } else if (is1080 && !tenEightyLink) {
           tenEightyLink = { title: fileTitle, url: m[1] };
         }
-        if (fourKLink && tenEightyLink) break;
       }
+
+      fourKCandidates.sort((a, b) => a.rank - b.rank);
+      const fourKLink = fourKCandidates[0] || null;
 
       if (fourKLink) {
         const driveUrl = await resolveProtectorToDrive(fourKLink.url, trace);
@@ -671,19 +680,47 @@ app.get("/stream", async (req, res) => {
   req.on("close", cleanup);
   res.on("close", cleanup);
 
-  try {
-    const upstream = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": UA,
-        "Accept": "*/*",
-      },
-      signal: abortCtrl.signal,
+  function openUpstreamStream(urlStr, redirectsLeft = 5) {
+    return new Promise((resolve, reject) => {
+      let parsed;
+      try {
+        parsed = new URL(urlStr);
+      } catch (e) {
+        return reject(e);
+      }
+      const mod = parsed.protocol === "https:" ? https : http;
+      const reqUpstream = mod.get(
+        urlStr,
+        {
+          headers: { "User-Agent": UA, "Accept": "*/*" },
+          highWaterMark: 2 * 1024 * 1024,
+        },
+        (upRes) => {
+          if (upRes.statusCode >= 300 && upRes.statusCode < 400 && upRes.headers.location && redirectsLeft > 0) {
+            upRes.resume();
+            const nextUrl = new URL(upRes.headers.location, urlStr).href;
+            return openUpstreamStream(nextUrl, redirectsLeft - 1).then(resolve, reject);
+          }
+          resolve(upRes);
+        }
+      );
+      abortCtrl.signal.addEventListener("abort", () => {
+        try { reqUpstream.destroy(); } catch {}
+      }, { once: true });
+      reqUpstream.on("error", reject);
     });
+  }
 
-    if (!upstream.ok) {
-      console.error("[upstream error]:", upstream.status, upstream.statusText);
-      return res.status(502).send("Upstream returned " + upstream.status);
+  try {
+    const upstreamRes = await openUpstreamStream(targetUrl);
+
+    if (upstreamRes.statusCode < 200 || upstreamRes.statusCode >= 400) {
+      upstreamRes.resume();
+      console.error("[upstream error]:", upstreamRes.statusCode, upstreamRes.statusMessage);
+      return res.status(502).send("Upstream returned " + upstreamRes.statusCode);
     }
+
+    nodeStream = upstreamRes;
 
     const isHevc =
       req.query.hevc === "1" ||
@@ -695,11 +732,15 @@ app.get("/stream", async (req, res) => {
     const args = [
       "-hide_banner",
       "-loglevel", "info",
-      "-threads", "1",
+      "-threads", "0",
       "-fflags", "nobuffer",
-      "-analyzeduration", "1000000",
-      "-probesize", "1000000",
+      "-analyzeduration", "500000",
+      "-probesize", "500000",
       "-i", "pipe:0",
+      "-map", "0:v:0",
+      "-map", "0:a:0",
+      "-sn",
+      "-dn",
       "-c:v", "copy",
     ];
 
@@ -711,6 +752,7 @@ app.get("/stream", async (req, res) => {
       "-c:a", "aac",
       "-b:a", "128k",
       "-ac", "2",
+      "-max_muxing_queue_size", "4096",
       "-movflags", "frag_keyframe+empty_moov+default_base_moof",
       "-f", "mp4",
       "pipe:1"
@@ -718,21 +760,8 @@ app.get("/stream", async (req, res) => {
 
     proc = spawn(ffmpegPath, args);
 
-    const { Readable } = require("stream");
-    if (upstream.body) {
-      if (typeof upstream.body.pipe === "function") {
-        nodeStream = upstream.body;
-      } else if (typeof Readable.fromWeb === "function") {
-        nodeStream = Readable.fromWeb(upstream.body);
-      }
-    }
-
-    if (!nodeStream) {
-      throw new Error("Unable to create stream from upstream body");
-    }
-
     nodeStream.on("error", (e) => {
-      console.warn("[upstream stream error]:", e.message);
+      if (e.name !== "AbortError") console.warn("[upstream stream error]:", e.message);
       cleanup();
     });
 
