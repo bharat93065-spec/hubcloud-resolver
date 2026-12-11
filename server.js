@@ -515,47 +515,46 @@ async function resolve4kHubStreams({ title, year, type = "movie", season = 1, ep
       fourKCandidates.sort((a, b) => a.rank - b.rank);
       const fourKLink = fourKCandidates[0] || null;
 
-      if (fourKLink) {
-        const driveUrl = await resolveProtectorToDrive(fourKLink.url, trace);
-        if (driveUrl) {
-          const directUrl = await resolveDriveToDirect(driveUrl, trace);
-          if (directUrl) {
-            streams.push({
-              id: "hubcloud-4k",
-              name: "MOON [4K UHD] · Dual Audio Direct",
-              server: "MOON",
-              language: "hi",
-              languageName: "Hindi + English Dual [4K UHD]",
-              quality: "4K",
-              url: directUrl,
-              rawUrl: directUrl,
-              type: "video",
-              format: "video",
-              subtitles: [],
-            });
-          }
+      if (fourKLink || tenEightyLink) {
+        const resolveOne = async (item) => {
+          if (!item) return null;
+          const driveUrl = await resolveProtectorToDrive(item.url, trace);
+          if (!driveUrl) return null;
+          return resolveDriveToDirect(driveUrl, trace);
+        };
+        const [direct4K, direct1080] = await Promise.all([
+          resolveOne(fourKLink),
+          resolveOne(tenEightyLink),
+        ]);
+        if (direct4K) {
+          streams.push({
+            id: "hubcloud-4k",
+            name: "MOON [4K UHD] · Dual Audio Direct",
+            server: "MOON",
+            language: "hi",
+            languageName: "Hindi + English Dual [4K UHD]",
+            quality: "4K",
+            url: direct4K,
+            rawUrl: direct4K,
+            type: "video",
+            format: "video",
+            subtitles: [],
+          });
         }
-      }
-
-      if (!streams.length && tenEightyLink) {
-        const driveUrl = await resolveProtectorToDrive(tenEightyLink.url, trace);
-        if (driveUrl) {
-          const directUrl = await resolveDriveToDirect(driveUrl, trace);
-          if (directUrl) {
-            streams.push({
-              id: "hubcloud-1080p",
-              name: "HubCloud [1080p] · Dual Audio Direct",
-              server: "hubcloud",
-              language: "hi",
-              languageName: "Hindi + English Dual",
-              quality: "1080p",
-              url: directUrl,
-              rawUrl: directUrl,
-              type: "video",
-              format: "video",
-              subtitles: [],
-            });
-          }
+        if (direct1080) {
+          streams.push({
+            id: "hubcloud-1080p",
+            name: "HubCloud [1080p] · Dual Audio Direct",
+            server: "hubcloud",
+            language: "hi",
+            languageName: "Hindi + English Dual",
+            quality: "1080p",
+            url: direct1080,
+            rawUrl: direct1080,
+            type: "video",
+            format: "video",
+            subtitles: [],
+          });
         }
       }
     }
@@ -800,7 +799,8 @@ app.get("/stream", async (req, res) => {
       "-b:a", "128k",
       "-ac", "2",
       "-max_muxing_queue_size", "4096",
-      "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+      "-movflags", "empty_moov+default_base_moof",
+      "-frag_duration", "500000",
       "-f", "mp4",
       "pipe:1"
     );
