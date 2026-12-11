@@ -80,6 +80,14 @@ function resolveRedirectUrl(html) {
   return null;
 }
 
+let protectorDispatcher = null;
+if (process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY) {
+  try {
+    const { ProxyAgent } = require("undici");
+    protectorDispatcher = new ProxyAgent(process.env.PROTECTOR_PROXY || process.env.HTTPS_PROXY);
+  } catch {}
+}
+
 async function fetchTextSmart(url, headers = {}, timeoutMs = 6000, trace = null) {
   let host = "";
   try {
@@ -95,13 +103,17 @@ async function fetchTextSmart(url, headers = {}, timeoutMs = 6000, trace = null)
   let resStatus = 0;
   let cfHeader = null;
   try {
-    const r = await fetch(url, { headers: reqHeaders, signal: AbortSignal.timeout(timeoutMs) });
+    const fetchOpts = { headers: reqHeaders, signal: AbortSignal.timeout(timeoutMs) };
+    if (protectorDispatcher && /greenmotors|hubdrive|gadgetsweb|hblinks/i.test(host)) {
+      fetchOpts.dispatcher = protectorDispatcher;
+    }
+    const r = await fetch(url, fetchOpts);
     resStatus = r.status;
     cfHeader = r.headers.get("cf-mitigated");
     if (r.ok) {
       const html = await r.text();
       if (!cfHeader && !html.includes("Just a moment...")) {
-        if (trace) trace.push({ url: url.slice(0, 80), status: r.status, via: "direct" });
+        if (trace) trace.push({ url: url.slice(0, 80), status: r.status, via: fetchOpts.dispatcher ? "proxy" : "direct" });
         return { ok: true, status: r.status, html };
       }
     }
@@ -109,30 +121,45 @@ async function fetchTextSmart(url, headers = {}, timeoutMs = 6000, trace = null)
     if (trace) trace.push({ url: url.slice(0, 80), error: e.message, via: "direct" });
   }
 
-  // Fallback to local Byparr / FlareSolverr if installed on port 8191
-  try {
-    const sRes = await fetch(SOLVER_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cmd: "request.get", url, maxTimeout: 25000 }),
-      signal: AbortSignal.timeout(28000),
-    });
-    if (sRes.ok) {
-      const data = await sRes.json();
-      const sol = data?.solution;
-      if (sol?.response && (!sol.status || sol.status < 400)) {
-        const cookieStr = Array.isArray(sol.cookies)
-          ? sol.cookies.map((c) => `${c.name}=${c.value}`).join("; ")
-          : "";
-        if (host && cookieStr) {
-          clearanceCache.set(host, { cookie: cookieStr, ua: sol.userAgent || UA, ts: Date.now() });
+  // Avoid retrying Byparr in the same resolve call if it already failed recently
+  const lastSolverFail = trace && trace.find((t) => t.solverFailed);
+  if (!lastSolverFail) {
+    try {
+      const sRes = await fetch(SOLVER_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cmd: "request.get", url, maxTimeout: 15000 }),
+        signal: AbortSignal.timeout(17000),
+      });
+      if (sRes.ok) {
+        const data = await sRes.json();
+        const sol = data?.solution;
+        if (sol?.response && (!sol.status || sol.status < 400) && !sol.response.includes("Just a moment...")) {
+          const cookieStr = Array.isArray(sol.cookies)
+            ? sol.cookies.map((c) => `${c.name}=${c.value}`).join("; ")
+            : "";
+          if (host && cookieStr) {
+            clearanceCache.set(host, { cookie: cookieStr, ua: sol.userAgent || UA, ts: Date.now() });
+          }
+          if (trace) trace.push({ url: url.slice(0, 80), status: sol.status || 200, via: "solver" });
+          return { ok: true, status: sol.status || 200, html: sol.response };
         }
-        if (trace) trace.push({ url: url.slice(0, 80), status: sol.status || 200, via: "solver" });
-        return { ok: true, status: sol.status || 200, html: sol.response };
+        if (trace) {
+          trace.push({
+            url: url.slice(0, 80),
+            status: resStatus,
+            cf: cfHeader,
+            solverFailed: true,
+            solverStatus: sol?.status ?? sRes.status,
+            solverMsg: data?.message || data?.status || null,
+          });
+        }
+      } else if (trace) {
+        trace.push({ url: url.slice(0, 80), status: resStatus, cf: cfHeader, solverFailed: true, solverHttp: sRes.status });
       }
+    } catch (e) {
+      if (trace) trace.push({ url: url.slice(0, 80), status: resStatus, cf: cfHeader, solverFailed: true, solverErr: e.message });
     }
-  } catch (e) {
-    if (trace) trace.push({ url: url.slice(0, 80), status: resStatus, cf: cfHeader, solverErr: e.message });
   }
 
   if (trace) trace.push({ url: url.slice(0, 80), status: resStatus, cf: cfHeader, via: "failed" });
@@ -472,6 +499,38 @@ app.get("/debug", async (req, res) => {
         urlTest = { error: e.message };
       }
     }
+    let solverPing = null;
+    try {
+      const rootSolverUrl = SOLVER_URL.replace(/\/v1\/?$/, "/");
+      const pRes = await fetch(rootSolverUrl, { signal: AbortSignal.timeout(2000) });
+      solverPing = { status: pRes.status, body: (await pRes.text()).slice(0, 160) };
+    } catch (e) {
+      solverPing = { error: e.message };
+    }
+    let solverTest = null;
+    if (req.query.solverUrl) {
+      try {
+        const sRes = await fetch(SOLVER_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cmd: "request.get", url: String(req.query.solverUrl), maxTimeout: 18000 }),
+          signal: AbortSignal.timeout(20000),
+        });
+        const data = await sRes.json().catch(() => null);
+        const sol = data?.solution;
+        solverTest = {
+          http: sRes.status,
+          status: data?.status,
+          message: data?.message,
+          solStatus: sol?.status,
+          cookies: Array.isArray(sol?.cookies) ? sol.cookies.length : 0,
+          hasRedirectO: Boolean(sol?.response && /['"]o['"]/.test(sol.response)),
+          snippet: sol?.response ? sol.response.slice(0, 200) : null,
+        };
+      } catch (e) {
+        solverTest = { error: e.message };
+      }
+    }
     res.json({
       platform: process.platform,
       arch: process.arch,
@@ -479,6 +538,9 @@ app.get("/debug", async (req, res) => {
       exists,
       version: versionRun?.stdout ? versionRun.stdout.toString().split("\n")[0] : null,
       spawnError: versionRun?.error ? versionRun.error.message : null,
+      hasProxy: Boolean(protectorDispatcher),
+      solverPing,
+      solverTest,
       urlTest,
     });
   } catch (err) {
