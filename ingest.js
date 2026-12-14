@@ -1,0 +1,308 @@
+#!/usr/bin/env node
+/**
+ * Self-Hosted 4K / 1080p HLS Ingest & R2 Uploader for 4movie.in
+ *
+ * Usage:
+ *   node ingest.js <tmdbId> [--quality=4k|1080p|both]
+ *   node ingest.js --trending [--limit=20] [--quality=both]
+ *
+ * Required .env variables:
+ *   TMDB_API_KEY, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET, R2_PUBLIC_URL
+ * Optional:
+ *   RESOLVER_BASE=http://127.0.0.1:3000
+ */
+
+const fs = require("fs");
+const path = require("path");
+const http = require("http");
+const https = require("https");
+const { spawn } = require("child_process");
+const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
+
+// Load local .env if present
+try {
+  const envPath = path.join(__dirname, ".env");
+  if (fs.existsSync(envPath)) {
+    for (const rawLine of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq > 0) {
+        const key = line.slice(0, eq).trim();
+        const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+        if (!process.env[key]) process.env[key] = val;
+      }
+    }
+  }
+} catch {}
+
+let ffmpegPath = null;
+try { ffmpegPath = require("ffmpeg-static"); } catch {}
+if (!ffmpegPath) {
+  try { ffmpegPath = require("@ffmpeg-installer/ffmpeg")?.path; } catch {}
+}
+if (!ffmpegPath) ffmpegPath = "ffmpeg";
+
+const TMDB_API_KEY = process.env.TMDB_API_KEY || "1865f43a0549ca50d341dd9ab8b29f49";
+const RESOLVER_BASE = (process.env.RESOLVER_BASE || "http://127.0.0.1:3000").replace(/\/+$/, "");
+const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID;
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
+const R2_BUCKET = process.env.R2_BUCKET || "4movie-cdn";
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
+
+function parseArgs(argv) {
+  const opts = { ids: [], trending: false, limit: 20, quality: "both" };
+  for (const arg of argv.slice(2)) {
+    if (arg === "--trending") opts.trending = true;
+    else if (arg.startsWith("--limit=")) opts.limit = Math.max(1, parseInt(arg.slice(8), 10) || 20);
+    else if (arg.startsWith("--quality=")) opts.quality = arg.slice(10).toLowerCase();
+    else if (/^\d+$/.test(arg)) opts.ids.push(arg);
+  }
+  return opts;
+}
+
+function createR2Client() {
+  const missing = [];
+  if (!R2_ACCOUNT_ID) missing.push("R2_ACCOUNT_ID");
+  if (!R2_ACCESS_KEY_ID) missing.push("R2_ACCESS_KEY_ID");
+  if (!R2_SECRET_ACCESS_KEY) missing.push("R2_SECRET_ACCESS_KEY");
+  if (!R2_PUBLIC_URL) missing.push("R2_PUBLIC_URL");
+  if (missing.length) {
+    throw new Error(`Missing required .env config: ${missing.join(", ")}`);
+  }
+  return new S3Client({
+    region: "auto",
+    endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+    credentials: {
+      accessKeyId: R2_ACCESS_KEY_ID,
+      secretAccessKey: R2_SECRET_ACCESS_KEY,
+    },
+  });
+}
+
+function downloadFile(urlStr, destPath, redirects = 5) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const mod = parsed.protocol === "https:" ? https : http;
+    const req = mod.get(
+      urlStr,
+      { headers: { "User-Agent": "Mozilla/5.0" }, highWaterMark: 2 * 1024 * 1024 },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
+          res.resume();
+          return downloadFile(new URL(res.headers.location, urlStr).href, destPath, redirects - 1).then(resolve, reject);
+        }
+        if (res.statusCode < 200 || res.statusCode >= 400) {
+          res.resume();
+          return reject(new Error(`Download HTTP ${res.statusCode}`));
+        }
+        const total = Number(res.headers["content-length"] || 0);
+        let received = 0;
+        let lastLog = Date.now();
+        const file = fs.createWriteStream(destPath);
+        res.on("data", (chunk) => {
+          received += chunk.length;
+          if (Date.now() - lastLog > 5000) {
+            lastLog = Date.now();
+            const mb = (received / 1048576).toFixed(1);
+            const pct = total ? ` (${((received / total) * 100).toFixed(1)}%)` : "";
+            process.stdout.write(`  Downloaded ${mb} MB${pct}\r`);
+          }
+        });
+        res.pipe(file);
+        file.on("finish", () => {
+          file.close(() => {
+            console.log(`  Download complete: ${(received / 1048576).toFixed(1)} MB`);
+            resolve(received);
+          });
+        });
+        file.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+  });
+}
+
+function packageHls(inputPath, outDir, isHevc) {
+  fs.mkdirSync(outDir, { recursive: true });
+  return new Promise((resolve, reject) => {
+    const args = [
+      "-hide_banner",
+      "-loglevel", "warning",
+      "-y",
+      "-i", inputPath,
+      "-map", "0:v:0",
+      "-map", "0:a:0",
+      "-sn",
+      "-dn",
+      "-c:v", "copy",
+      ...(isHevc ? ["-tag:v", "hvc1"] : []),
+      "-c:a", "aac",
+      "-b:a", "128k",
+      "-ac", "2",
+      "-f", "hls",
+      "-hls_time", "4",
+      "-hls_playlist_type", "vod",
+      "-hls_segment_type", "fmp4",
+      "-hls_fmp4_init_filename", "init.mp4",
+      "-hls_segment_filename", path.join(outDir, "seg_%05d.m4s"),
+      "-master_pl_name", "master.m3u8",
+      path.join(outDir, "index.m3u8"),
+    ];
+    const proc = spawn(ffmpegPath, args, { stdio: "inherit" });
+    proc.on("error", reject);
+    proc.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`ffmpeg exited with code ${code}`));
+    });
+  });
+}
+
+function getMimeType(filename) {
+  if (filename.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+  if (filename.endsWith(".m4s")) return "video/iso.segment";
+  if (filename.endsWith(".mp4")) return "video/mp4";
+  if (filename.endsWith(".json")) return "application/json";
+  return "application/octet-stream";
+}
+
+async function uploadDirectory(s3, localDir, r2Prefix) {
+  const files = fs.readdirSync(localDir);
+  let idx = 0;
+  const concurrency = 6;
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (idx < files.length) {
+      const f = files[idx++];
+      const fullPath = path.join(localDir, f);
+      const key = `${r2Prefix}/${f}`;
+      const isPlaylist = f.endsWith(".m3u8");
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: R2_BUCKET,
+          Key: key,
+          Body: fs.createReadStream(fullPath),
+          ContentType: getMimeType(f),
+          CacheControl: isPlaylist
+            ? "public, max-age=300"
+            : "public, max-age=31536000, immutable",
+        })
+      );
+    }
+  });
+  await Promise.all(workers);
+  console.log(`  Uploaded ${files.length} HLS files to r2://${R2_BUCKET}/${r2Prefix}/`);
+}
+
+async function loadCatalog(s3) {
+  try {
+    const res = await s3.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: "catalog.json" }));
+    const text = await res.Body.transformToString();
+    return JSON.parse(text);
+  } catch {
+    return {};
+  }
+}
+
+async function saveCatalog(s3, catalog) {
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: R2_BUCKET,
+      Key: "catalog.json",
+      Body: JSON.stringify(catalog, null, 2),
+      ContentType: "application/json",
+      CacheControl: "public, max-age=60",
+    })
+  );
+}
+
+async function ingestMovie(s3, tmdbId, qualityMode) {
+  const tmdbRes = await fetch(`https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${encodeURIComponent(TMDB_API_KEY)}`);
+  if (!tmdbRes.ok) throw new Error(`TMDB lookup failed for ${tmdbId}: ${tmdbRes.status}`);
+  const movie = await tmdbRes.json();
+  const title = movie.title || movie.original_title;
+  const year = String(movie.release_date || "").slice(0, 4);
+  console.log(`\n=== Ingesting [${tmdbId}] ${title} (${year}) ===`);
+
+  const q = new URLSearchParams({ title, ...(year ? { year } : {}), type: "movie" });
+  const res = await fetch(`${RESOLVER_BASE}/resolve?${q.toString()}`, { signal: AbortSignal.timeout(30000) });
+  const data = await res.json();
+  if (!data.ok || !Array.isArray(data.streams) || !data.streams.length) {
+    console.warn(`  Skipping ${tmdbId}: no streams resolved.`);
+    return;
+  }
+
+  const wanted = [];
+  const stream4k = data.streams.find((s) => s.quality === "4K" || s.id === "hubcloud-4k");
+  const stream1080 = data.streams.find((s) => s.quality === "1080p" || s.id === "hubcloud-1080p");
+  if ((qualityMode === "both" || qualityMode === "4k") && stream4k?.rawUrl) {
+    wanted.push({ qKey: "4k", rawUrl: stream4k.rawUrl, isHevc: true });
+  }
+  if ((qualityMode === "both" || qualityMode === "1080p") && stream1080?.rawUrl) {
+    wanted.push({ qKey: "1080p", rawUrl: stream1080.rawUrl, isHevc: /hevc|x265|10bit/i.test(stream1080.rawUrl) });
+  }
+
+  if (!wanted.length) {
+    console.warn(`  Skipping ${tmdbId}: requested quality "${qualityMode}" not found.`);
+    return;
+  }
+
+  const workDir = path.join("/tmp/4movie-ingest", String(tmdbId));
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const catalog = await loadCatalog(s3);
+  const entry = catalog[String(tmdbId)] || { title, year, streams: {} };
+
+  try {
+    for (const item of wanted) {
+      const srcPath = path.join(workDir, `source_${item.qKey}.mkv`);
+      const hlsDir = path.join(workDir, `hls_${item.qKey}`);
+      console.log(`  [${item.qKey}] Downloading source...`);
+      await downloadFile(item.rawUrl, srcPath);
+      console.log(`  [${item.qKey}] Packaging HLS fMP4 segments...`);
+      await packageHls(srcPath, hlsDir, item.isHevc);
+      try { fs.unlinkSync(srcPath); } catch {}
+      const r2Prefix = `movies/${tmdbId}/${item.qKey}`;
+      await uploadDirectory(s3, hlsDir, r2Prefix);
+      entry.streams[item.qKey] = `${R2_PUBLIC_URL}/${r2Prefix}/master.m3u8`;
+    }
+    entry.updatedAt = new Date().toISOString();
+    catalog[String(tmdbId)] = entry;
+    await saveCatalog(s3, catalog);
+    console.log(`  Catalog updated: ${JSON.stringify(entry.streams)}`);
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  const s3 = createR2Client();
+
+  let ids = [...opts.ids];
+  if (opts.trending) {
+    const tr = await fetch(`https://api.themoviedb.org/3/trending/movie/week?api_key=${encodeURIComponent(TMDB_API_KEY)}`);
+    const trData = await tr.json();
+    const trendingIds = (trData.results || []).slice(0, opts.limit).map((m) => String(m.id));
+    ids.push(...trendingIds);
+  }
+  ids = [...new Set(ids)];
+
+  if (!ids.length) {
+    console.log("Usage: node ingest.js <tmdbId> [--quality=4k|1080p|both]  OR  node ingest.js --trending [--limit=20]");
+    process.exit(1);
+  }
+
+  for (const id of ids) {
+    try {
+      await ingestMovie(s3, id, opts.quality);
+    } catch (err) {
+      console.error(`  Failed ingest for ${id}:`, err.message);
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error("Fatal ingest error:", err);
+  process.exit(1);
+});
