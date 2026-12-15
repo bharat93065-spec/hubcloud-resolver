@@ -22,25 +22,52 @@ var DEFAULT_HEADERS = {
 
 var MAGIC_HEADER = [109, 118, 109, 49]; // "mvm1"
 
-var _undici = null;
-var _proxyDispatcher = null;
-var _proxyInitDone = false;
-function getProxyDispatcher() {
-    if (!_proxyInitDone) {
-        _proxyInitDone = true;
-        try {
-            _undici = require('undici');
-            var _proxyUrl = process.env.MOVY_PROXY || process.env.PROTECTOR_PROXY || '';
-            if (_proxyUrl && _undici.ProxyAgent) {
-                _proxyDispatcher = new _undici.ProxyAgent(_proxyUrl);
+var _execFile = null;
+try { _execFile = require('child_process').execFile; } catch (_) {}
+
+function getMovyProxyUrl() {
+    return process.env.MOVY_PROXY || process.env.PROTECTOR_PROXY || '';
+}
+
+function curlFetch(url, options, timeoutMs, proxyUrl) {
+    return new Promise(function(resolve, reject) {
+        if (!_execFile) return reject(new Error('child_process unavailable'));
+        var sec = Math.max(2, Math.ceil((timeoutMs || 5000) / 1000));
+        var args = ['-4', '-sS', '-L', '--max-time', String(sec), '-w', '\n__CURL_STATUS__:%{http_code}'];
+        if (proxyUrl) args.push('-x', proxyUrl);
+        var hdrs = (options && options.headers) || {};
+        for (var k in hdrs) {
+            if (Object.prototype.hasOwnProperty.call(hdrs, k) && hdrs[k] != null) {
+                args.push('-H', k + ': ' + hdrs[k]);
             }
-        } catch (_) {}
-    }
-    return _proxyDispatcher;
+        }
+        args.push(String(url));
+        _execFile('curl', args, { maxBuffer: 8 * 1024 * 1024 }, function(err, stdout, stderr) {
+            if (err) return reject(new Error((stderr || err.message || 'curl failed').trim()));
+            var marker = '\n__CURL_STATUS__:';
+            var idx = stdout.lastIndexOf(marker);
+            if (idx === -1) return reject(new Error('Unexpected curl output'));
+            var body = stdout.slice(0, idx);
+            var status = parseInt(stdout.slice(idx + marker.length).trim(), 10) || 0;
+            resolve({
+                ok: status >= 200 && status < 300,
+                status: status,
+                url: url,
+                headers: { get: function() { return ''; } },
+                text: async function() { return body; },
+                json: async function() { return JSON.parse(body); }
+            });
+        });
+    });
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
     timeoutMs = timeoutMs || 2800;
+    var proxyUrl = getMovyProxyUrl();
+    if (proxyUrl && /wecollege\.net/i.test(String(url))) {
+        return curlFetch(url, options, Math.max(timeoutMs, 6000), proxyUrl);
+    }
+
     var timer;
     var timeoutPromise = new Promise(function(_, reject) {
         timer = setTimeout(function() {
@@ -49,12 +76,8 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     });
 
     try {
-        var dispatcher = getProxyDispatcher();
-        var useProxy = dispatcher && /wecollege\.net/i.test(String(url));
-        var fetchFn = (useProxy && _undici && _undici.fetch) ? _undici.fetch : fetch;
-        var fetchOpts = useProxy ? Object.assign({}, options || {}, { dispatcher: dispatcher }) : options;
         var res = await Promise.race([
-            fetchFn(url, fetchOpts),
+            fetch(url, options),
             timeoutPromise
         ]);
         clearTimeout(timer);
