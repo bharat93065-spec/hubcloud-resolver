@@ -23,7 +23,92 @@ var DEFAULT_HEADERS = {
 var MAGIC_HEADER = [109, 118, 109, 49]; // "mvm1"
 
 var _execFile = null;
+var _http = null;
+var _https = null;
 try { _execFile = require('child_process').execFile; } catch (_) {}
+try { _http = require('http'); _https = require('https'); } catch (_) {}
+
+var _dohCache = new Map();
+var _dohPending = new Map();
+var _httpAgent = _http ? new _http.Agent({ keepAlive: true, maxSockets: 10 }) : null;
+var _httpsAgent = _https ? new _https.Agent({ keepAlive: true, maxSockets: 10 }) : null;
+
+async function resolveHostDoh(hostname) {
+    if (!hostname) return null;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) return hostname;
+    if (_dohCache.has(hostname)) return _dohCache.get(hostname);
+    if (_dohPending.has(hostname)) return _dohPending.get(hostname);
+    var p = (async function() {
+        try {
+            var res = await fetch('https://cloudflare-dns.com/dns-query?name=' + encodeURIComponent(hostname) + '&type=A', {
+                headers: { 'accept': 'application/dns-json' },
+                signal: AbortSignal.timeout(4000)
+            });
+            if (res.ok) {
+                var data = await res.json();
+                var ans = (data && data.Answer || []).find(function(a) { return a.type === 1 && a.data; });
+                if (ans && ans.data) {
+                    _dohCache.set(hostname, ans.data);
+                    return ans.data;
+                }
+            }
+        } catch (_) {}
+        return null;
+    })();
+    _dohPending.set(hostname, p);
+    try { return await p; } finally { _dohPending.delete(hostname); }
+}
+
+async function dohFetch(urlStr, options, timeoutMs, redirects) {
+    if (redirects === undefined) redirects = 5;
+    if (!_http || !_https) return fetch(urlStr, options);
+    var parsed = new URL(urlStr);
+    var ip = await resolveHostDoh(parsed.hostname);
+    var mod = parsed.protocol === 'https:' ? _https : _http;
+    var agent = parsed.protocol === 'https:' ? _httpsAgent : _httpAgent;
+
+    return new Promise(function(resolve, reject) {
+        var reqOpts = {
+            method: (options && options.method) || 'GET',
+            headers: Object.assign({}, (options && options.headers) || {}),
+            timeout: timeoutMs || 15000,
+            agent: agent
+        };
+        if (parsed.protocol === 'https:') reqOpts.servername = parsed.hostname;
+        if (ip) {
+            reqOpts.lookup = function(_host, opts, cb) {
+                if (opts && opts.all) cb(null, [{ address: ip, family: 4 }]);
+                else cb(null, ip, 4);
+            };
+        }
+        var req = mod.request(parsed, reqOpts, function(res) {
+            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
+                res.resume();
+                var nextUrl = new URL(res.headers.location, urlStr).toString();
+                return dohFetch(nextUrl, options, timeoutMs, redirects - 1).then(resolve, reject);
+            }
+            var chunks = [];
+            res.on('data', function(c) { chunks.push(c); });
+            res.on('end', function() {
+                var buf = Buffer.concat(chunks);
+                var hdrs = res.headers || {};
+                resolve({
+                    ok: res.statusCode >= 200 && res.statusCode < 300,
+                    status: res.statusCode || 0,
+                    url: urlStr,
+                    headers: { get: function(k) { return hdrs[String(k).toLowerCase()] || ''; } },
+                    buffer: async function() { return buf; },
+                    text: async function() { return buf.toString('utf8'); },
+                    json: async function() { return JSON.parse(buf.toString('utf8')); }
+                });
+            });
+            res.on('error', reject);
+        });
+        req.on('timeout', function() { req.destroy(new Error('Request timeout (' + (timeoutMs || 15000) + 'ms)')); });
+        req.on('error', reject);
+        req.end();
+    });
+}
 
 function getMovyProxyUrl() {
     return process.env.MOVY_PROXY || process.env.PROTECTOR_PROXY || '';
@@ -66,6 +151,9 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     var proxyUrl = getMovyProxyUrl();
     if (proxyUrl && /wecollege\.net/i.test(String(url))) {
         return curlFetch(url, options, Math.max(timeoutMs, 6000), proxyUrl);
+    }
+    if (!/wecollege\.net/i.test(String(url)) && process.env.MOVY_USE_DOH !== '0') {
+        return dohFetch(String(url), options, Math.max(timeoutMs, 5000));
     }
 
     var timer;
@@ -595,7 +683,7 @@ async function isMovyStreamPlayable(st) {
             return mp4Ct.indexOf('text/html') === -1;
         }
 
-        var plRes = await fetchWithTimeout(st.url, { headers: hdrs }, 3500);
+        var plRes = await fetchWithTimeout(st.url, { headers: hdrs }, 12000);
         if (plRes.status < 200 || plRes.status >= 400) return false;
         var plText = await plRes.text();
         if (plText.indexOf('#EXTM3U') === -1) return false;
@@ -607,7 +695,7 @@ async function isMovyStreamPlayable(st) {
 
         if (plText.indexOf('#EXT-X-STREAM-INF') >= 0) {
             var varUrl = resolveRelativeUrl(entries[0], baseUrl);
-            var varRes = await fetchWithTimeout(varUrl, { headers: hdrs }, 3200);
+            var varRes = await fetchWithTimeout(varUrl, { headers: hdrs }, 12000);
             if (varRes.status < 200 || varRes.status >= 400) return false;
             var varText = await varRes.text();
             if (varText.indexOf('#EXTM3U') === -1) return false;
@@ -623,7 +711,7 @@ async function isMovyStreamPlayable(st) {
 
         var segHdrs = Object.assign({}, hdrs, { 'Range': 'bytes=0-63' });
         var segChecks = await Promise.all(checkUrls.map(async function(su) {
-            var sr = await fetchWithTimeout(su, { headers: segHdrs }, 3200);
+            var sr = await fetchWithTimeout(su, { headers: segHdrs }, 12000);
             try { if (sr && sr.body && typeof sr.body.cancel === 'function') sr.body.cancel(); } catch (_) {}
             if (sr.status < 200 || sr.status >= 400) return false;
             var sCt = (sr.headers.get('content-type') || '').toLowerCase();
@@ -751,7 +839,7 @@ async function getStreams(tmdbId, mediaType, season, episode, extraArgs) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { getStreams: getStreams };
+    module.exports = { getStreams: getStreams, dohFetch: dohFetch };
 }
 if (typeof globalThis !== 'undefined') {
     globalThis.getStreams = getStreams;

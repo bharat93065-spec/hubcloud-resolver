@@ -228,8 +228,8 @@ function pickMovyStream(streams, targetQuality) {
   const rank = (s) => {
     const tag = String(s.audio?.tag || "").toUpperCase();
     const audioScore = tag === "ENG" || tag === "MULTI" ? 2 : 0;
-    const hlsScore = s.format === "hls" ? 1 : 0;
-    return audioScore * 10 + hlsScore;
+    const directHlsScore = s.format === "hls" && !s.isAdaptive ? 2 : s.format === "hls" ? 1 : 0;
+    return audioScore * 10 + directHlsScore;
   };
   const matches = streams.filter((s) => {
     const q = String(s.quality || "").toLowerCase();
@@ -244,6 +244,176 @@ function pickMovyStream(streams, targetQuality) {
   }
   matches.sort((a, b) => rank(b) - rank(a));
   return matches[0] || null;
+}
+
+async function fetchDohWithRetry(url, headers, retries = 3) {
+  let lastErr;
+  for (let i = 0; i < retries; i++) {
+    try {
+      const res = await movy.dohFetch(url, { headers: headers || {} }, 25000);
+      const ct = String(res.headers.get("content-type") || "").toLowerCase();
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (ct.includes("text/html")) throw new Error("Unexpected text/html response");
+      return await res.buffer();
+    } catch (err) {
+      lastErr = err;
+      if (i < retries - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+function startLocalDohRelay(headers) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(async (req, res) => {
+      try {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const target = u.searchParams.get("u");
+        if (!target) { res.writeHead(400); return res.end(); }
+        const buf = await fetchDohWithRetry(target, headers, 3);
+        const isPl = target.includes(".m3u8");
+        if (isPl) {
+          const base = `http://127.0.0.1:${server.address().port}/?u=`;
+          const rewritten = buf.toString("utf8").split(/\r?\n/).map((line) => {
+            const t = line.trim();
+            if (!t) return line;
+            if (t.startsWith("#")) {
+              return line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${base}${encodeURIComponent(new URL(uri, target).toString())}"`);
+            }
+            return `${base}${encodeURIComponent(new URL(t, target).toString())}`;
+          }).join("\n");
+          res.writeHead(200, { "Content-Type": "application/vnd.apple.mpegurl" });
+          return res.end(rewritten);
+        }
+        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": buf.length });
+        res.end(buf);
+      } catch (err) {
+        res.writeHead(502);
+        res.end(err.message || "relay error");
+      }
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve({ server, baseUrl: `http://127.0.0.1:${server.address().port}` }));
+  });
+}
+
+async function tryMirrorFmp4HlsToR2(s3, item, r2Prefix) {
+  let plUrl = item.rawUrl;
+  let plText = (await fetchDohWithRetry(plUrl, item.headers)).toString("utf8");
+  if (!plText.includes("#EXTM3U")) throw new Error("Invalid m3u8 playlist");
+
+  if (plText.includes("#EXT-X-STREAM-INF")) {
+    const lines = plText.split(/\r?\n/);
+    let bestUrl = null;
+    let bestBw = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/BANDWIDTH=(\d+)/);
+      if (m && lines[i + 1] && !lines[i + 1].trim().startsWith("#")) {
+        const bw = Number(m[1]);
+        if (bw > bestBw) {
+          bestBw = bw;
+          bestUrl = new URL(lines[i + 1].trim(), plUrl).toString();
+        }
+      }
+    }
+    if (!bestUrl) return false;
+    plUrl = bestUrl;
+    plText = (await fetchDohWithRetry(plUrl, item.headers)).toString("utf8");
+  }
+
+  if (!plText.includes("#EXT-X-MAP")) return false;
+
+  const lines = plText.split(/\r?\n/);
+  const mapLineIdx = lines.findIndex((l) => l.startsWith("#EXT-X-MAP:"));
+  const mapMatch = mapLineIdx >= 0 ? lines[mapLineIdx].match(/URI="([^"]+)"/) : null;
+  if (!mapMatch) return false;
+
+  const initUrl = new URL(mapMatch[1], plUrl).toString();
+  const segments = [];
+  const outLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed) { outLines.push(raw); continue; }
+    if (i === mapLineIdx) {
+      outLines.push(raw.replace(/URI="[^"]+"/, 'URI="init.mp4"'));
+    } else if (trimmed.startsWith("#")) {
+      outLines.push(raw);
+    } else {
+      const segName = `seg_${String(segments.length + 1).padStart(5, "0")}.m4s`;
+      segments.push({ url: new URL(trimmed, plUrl).toString(), name: segName });
+      outLines.push(segName);
+    }
+  }
+
+  if (!segments.length) return false;
+
+  console.log(`  [${item.qKey}] Direct fMP4 HLS mirror (${segments.length} segments) -> r2://${R2_BUCKET}/${r2Prefix}/`);
+  const initBuf = await fetchDohWithRetry(initUrl, item.headers);
+  await s3.send(new PutObjectCommand({
+    Bucket: R2_BUCKET,
+    Key: `${r2Prefix}/init.mp4`,
+    Body: initBuf,
+    ContentType: "video/mp4",
+    CacheControl: "public, max-age=31536000, immutable",
+  }));
+
+  let idx = 0;
+  let uploaded = 0;
+  let totalBytes = initBuf.length;
+  const concurrency = 6;
+  const startMs = Date.now();
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (idx < segments.length) {
+      const seg = segments[idx++];
+      const buf = await fetchDohWithRetry(seg.url, item.headers);
+      await s3.send(new PutObjectCommand({
+        Bucket: R2_BUCKET,
+        Key: `${r2Prefix}/${seg.name}`,
+        Body: buf,
+        ContentType: "video/iso.segment",
+        CacheControl: "public, max-age=31536000, immutable",
+      }));
+      totalBytes += buf.length;
+      uploaded++;
+      if (uploaded % 25 === 0 || uploaded === segments.length) {
+        const mb = (totalBytes / 1048576).toFixed(1);
+        const pct = ((uploaded / segments.length) * 100).toFixed(1);
+        const elapsedSec = Math.max(1, (Date.now() - startMs) / 1000);
+        const rate = (totalBytes / 1048576 / elapsedSec).toFixed(2);
+        console.log(`  [${item.qKey}] ${uploaded}/${segments.length} segments (${pct}%) - ${mb} MB @ ${rate} MB/s`);
+      }
+    }
+  });
+  await Promise.all(workers);
+
+  const is4k = item.qKey === "4k";
+  const masterM3u8 = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:6",
+    `#EXT-X-STREAM-INF:BANDWIDTH=${is4k ? 12000000 : 4500000},RESOLUTION=${is4k ? "3840x2160" : "1920x1080"}`,
+    "index.m3u8",
+    "",
+  ].join("\n");
+
+  await s3.send(new PutObjectCommand({
+    Bucket: R2_BUCKET,
+    Key: `${r2Prefix}/index.m3u8`,
+    Body: outLines.join("\n"),
+    ContentType: "application/vnd.apple.mpegurl",
+    CacheControl: "public, max-age=300",
+  }));
+  await s3.send(new PutObjectCommand({
+    Bucket: R2_BUCKET,
+    Key: `${r2Prefix}/master.m3u8`,
+    Body: masterM3u8,
+    ContentType: "application/vnd.apple.mpegurl",
+    CacheControl: "public, max-age=300",
+  }));
+  console.log(`  [${item.qKey}] Completed direct R2 upload (${(totalBytes / 1048576).toFixed(1)} MB)`);
+  return true;
 }
 
 async function resolveStreamsForMovie(tmdbId, title, year, qualityMode, sourceMode) {
@@ -321,27 +491,37 @@ async function ingestMovie(s3, tmdbId, qualityMode, sourceMode) {
 
   try {
     for (const item of wanted) {
-      const hlsDir = path.join(workDir, `hls_${item.qKey}`);
+      const r2Prefix = `movies/${tmdbId}/${item.qKey}`;
       console.log(`  [${item.qKey}] Source: ${item.label || item.rawUrl.slice(0, 80)}`);
       if (item.isHls) {
-        console.log(`  [${item.qKey}] Packaging HLS directly from stream...`);
-        await packageHls(item.rawUrl, hlsDir, item.isHevc, item.headers);
+        const mirrored = await tryMirrorFmp4HlsToR2(s3, item, r2Prefix);
+        if (!mirrored) {
+          const hlsDir = path.join(workDir, `hls_${item.qKey}`);
+          console.log(`  [${item.qKey}] Packaging HLS via local DoH relay + ffmpeg...`);
+          const relay = await startLocalDohRelay(item.headers);
+          try {
+            await packageHls(`${relay.baseUrl}/?u=${encodeURIComponent(item.rawUrl)}`, hlsDir, item.isHevc);
+          } finally {
+            relay.server.close();
+          }
+          await uploadDirectory(s3, hlsDir, r2Prefix);
+        }
       } else {
+        const hlsDir = path.join(workDir, `hls_${item.qKey}`);
         const srcPath = path.join(workDir, `source_${item.qKey}.mkv`);
         console.log(`  [${item.qKey}] Downloading source...`);
         await downloadFile(item.rawUrl, srcPath);
         console.log(`  [${item.qKey}] Packaging HLS fMP4 segments...`);
         await packageHls(srcPath, hlsDir, item.isHevc);
         try { fs.unlinkSync(srcPath); } catch {}
+        await uploadDirectory(s3, hlsDir, r2Prefix);
       }
-      const r2Prefix = `movies/${tmdbId}/${item.qKey}`;
-      await uploadDirectory(s3, hlsDir, r2Prefix);
       entry.streams[item.qKey] = `${R2_PUBLIC_URL}/${r2Prefix}/master.m3u8`;
+      entry.updatedAt = new Date().toISOString();
+      catalog[String(tmdbId)] = entry;
+      await saveCatalog(s3, catalog);
+      console.log(`  Catalog updated (${item.qKey}): ${entry.streams[item.qKey]}`);
     }
-    entry.updatedAt = new Date().toISOString();
-    catalog[String(tmdbId)] = entry;
-    await saveCatalog(s3, catalog);
-    console.log(`  Catalog updated: ${JSON.stringify(entry.streams)}`);
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
