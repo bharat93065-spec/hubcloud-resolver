@@ -3,8 +3,8 @@
  * Self-Hosted 4K / 1080p HLS Ingest & R2 Uploader for 4movie.in
  *
  * Usage:
- *   node ingest.js <tmdbId> [--quality=4k|1080p|both]
- *   node ingest.js --trending [--limit=20] [--quality=both]
+ *   node ingest.js <tmdbId> [--quality=4k|1080p|both] [--source=movy|hubcloud|auto]
+ *   node ingest.js --trending [--limit=20] [--quality=both] [--source=movy]
  *
  * Required .env variables:
  *   TMDB_API_KEY, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET, R2_PUBLIC_URL
@@ -18,6 +18,7 @@ const http = require("http");
 const https = require("https");
 const { spawn } = require("child_process");
 const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
+const movy = require("./movy");
 
 // Load local .env if present
 try {
@@ -52,11 +53,12 @@ const R2_BUCKET = process.env.R2_BUCKET || "4movie-cdn";
 const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
 
 function parseArgs(argv) {
-  const opts = { ids: [], trending: false, limit: 20, quality: "both" };
+  const opts = { ids: [], trending: false, limit: 20, quality: "both", source: "movy" };
   for (const arg of argv.slice(2)) {
     if (arg === "--trending") opts.trending = true;
     else if (arg.startsWith("--limit=")) opts.limit = Math.max(1, parseInt(arg.slice(8), 10) || 20);
     else if (arg.startsWith("--quality=")) opts.quality = arg.slice(10).toLowerCase();
+    else if (arg.startsWith("--source=")) opts.source = arg.slice(9).toLowerCase();
     else if (/^\d+$/.test(arg)) opts.ids.push(arg);
   }
   return opts;
@@ -124,13 +126,19 @@ function downloadFile(urlStr, destPath, redirects = 5) {
   });
 }
 
-function packageHls(inputPath, outDir, isHevc) {
+function packageHls(inputPath, outDir, isHevc, inputHeaders) {
   fs.mkdirSync(outDir, { recursive: true });
+  const headerLines = inputHeaders
+    ? Object.entries(inputHeaders).map(([k, v]) => `${k}: ${v}`).join("\r\n") + "\r\n"
+    : "";
+  const isRemote = /^https?:\/\//i.test(inputPath);
   return new Promise((resolve, reject) => {
     const args = [
       "-hide_banner",
       "-loglevel", "warning",
       "-y",
+      ...(isRemote && headerLines ? ["-headers", headerLines] : []),
+      ...(isRemote ? ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"] : []),
       "-i", inputPath,
       "-map", "0:v:0",
       "-map", "0:a:0",
@@ -216,34 +224,92 @@ async function saveCatalog(s3, catalog) {
   );
 }
 
-async function ingestMovie(s3, tmdbId, qualityMode) {
+function pickMovyStream(streams, targetQuality) {
+  const rank = (s) => {
+    const tag = String(s.audio?.tag || "").toUpperCase();
+    const audioScore = tag === "ENG" || tag === "MULTI" ? 2 : 0;
+    const hlsScore = s.format === "hls" ? 1 : 0;
+    return audioScore * 10 + hlsScore;
+  };
+  const matches = streams.filter((s) => {
+    const q = String(s.quality || "").toLowerCase();
+    if (targetQuality === "4k") return q.includes("2160") || q.includes("4k");
+    if (targetQuality === "1080p") return q.includes("1080");
+    return false;
+  });
+  if (!matches.length && targetQuality === "1080p") {
+    const fallback = streams.filter((s) => /auto|720/i.test(String(s.quality || "")));
+    fallback.sort((a, b) => rank(b) - rank(a));
+    return fallback[0] || null;
+  }
+  matches.sort((a, b) => rank(b) - rank(a));
+  return matches[0] || null;
+}
+
+async function resolveStreamsForMovie(tmdbId, title, year, qualityMode, sourceMode) {
+  const wanted = [];
+  if (sourceMode === "movy" || sourceMode === "auto") {
+    const movyStreams = await movy.getStreams(String(tmdbId), "movie", null, null, { title, year });
+    console.log(`  [movy] Found ${movyStreams.length} healthy streams`);
+    const s4k = pickMovyStream(movyStreams, "4k");
+    const s1080 = pickMovyStream(movyStreams, "1080p");
+    if ((qualityMode === "both" || qualityMode === "4k") && s4k?.url) {
+      wanted.push({
+        qKey: "4k",
+        rawUrl: s4k.url,
+        headers: s4k.headers,
+        isHls: s4k.format === "hls",
+        isHevc: /hevc|265/i.test(`${s4k.codec || ""} ${s4k.name || ""}`),
+        label: s4k.name,
+      });
+    }
+    if ((qualityMode === "both" || qualityMode === "1080p") && s1080?.url) {
+      wanted.push({
+        qKey: "1080p",
+        rawUrl: s1080.url,
+        headers: s1080.headers,
+        isHls: s1080.format === "hls",
+        isHevc: /hevc|265/i.test(`${s1080.codec || ""} ${s1080.name || ""}`),
+        label: s1080.name,
+      });
+    }
+  }
+
+  if ((!wanted.length && sourceMode === "auto") || sourceMode === "hubcloud") {
+    const q = new URLSearchParams({ title, ...(year ? { year } : {}), type: "movie" });
+    const res = await fetch(`${RESOLVER_BASE}/resolve?${q.toString()}`, { signal: AbortSignal.timeout(30000) });
+    const data = await res.json();
+    if (data.ok && Array.isArray(data.streams)) {
+      const stream4k = data.streams.find((s) => s.quality === "4K" || s.id === "hubcloud-4k");
+      const stream1080 = data.streams.find((s) => s.quality === "1080p" || s.id === "hubcloud-1080p");
+      if ((qualityMode === "both" || qualityMode === "4k") && stream4k?.rawUrl && !wanted.some((w) => w.qKey === "4k")) {
+        wanted.push({ qKey: "4k", rawUrl: stream4k.rawUrl, isHls: false, isHevc: true, label: "HubCloud 4K" });
+      }
+      if ((qualityMode === "both" || qualityMode === "1080p") && stream1080?.rawUrl && !wanted.some((w) => w.qKey === "1080p")) {
+        wanted.push({
+          qKey: "1080p",
+          rawUrl: stream1080.rawUrl,
+          isHls: false,
+          isHevc: /hevc|x265|10bit/i.test(stream1080.rawUrl),
+          label: "HubCloud 1080p",
+        });
+      }
+    }
+  }
+  return wanted;
+}
+
+async function ingestMovie(s3, tmdbId, qualityMode, sourceMode) {
   const tmdbRes = await fetch(`https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${encodeURIComponent(TMDB_API_KEY)}`);
   if (!tmdbRes.ok) throw new Error(`TMDB lookup failed for ${tmdbId}: ${tmdbRes.status}`);
   const movie = await tmdbRes.json();
   const title = movie.title || movie.original_title;
   const year = String(movie.release_date || "").slice(0, 4);
-  console.log(`\n=== Ingesting [${tmdbId}] ${title} (${year}) ===`);
+  console.log(`\n=== Ingesting [${tmdbId}] ${title} (${year}) [source=${sourceMode}] ===`);
 
-  const q = new URLSearchParams({ title, ...(year ? { year } : {}), type: "movie" });
-  const res = await fetch(`${RESOLVER_BASE}/resolve?${q.toString()}`, { signal: AbortSignal.timeout(30000) });
-  const data = await res.json();
-  if (!data.ok || !Array.isArray(data.streams) || !data.streams.length) {
-    console.warn(`  Skipping ${tmdbId}: no streams resolved.`);
-    return;
-  }
-
-  const wanted = [];
-  const stream4k = data.streams.find((s) => s.quality === "4K" || s.id === "hubcloud-4k");
-  const stream1080 = data.streams.find((s) => s.quality === "1080p" || s.id === "hubcloud-1080p");
-  if ((qualityMode === "both" || qualityMode === "4k") && stream4k?.rawUrl) {
-    wanted.push({ qKey: "4k", rawUrl: stream4k.rawUrl, isHevc: true });
-  }
-  if ((qualityMode === "both" || qualityMode === "1080p") && stream1080?.rawUrl) {
-    wanted.push({ qKey: "1080p", rawUrl: stream1080.rawUrl, isHevc: /hevc|x265|10bit/i.test(stream1080.rawUrl) });
-  }
-
+  const wanted = await resolveStreamsForMovie(tmdbId, title, year, qualityMode, sourceMode);
   if (!wanted.length) {
-    console.warn(`  Skipping ${tmdbId}: requested quality "${qualityMode}" not found.`);
+    console.warn(`  Skipping ${tmdbId}: no streams found for quality="${qualityMode}".`);
     return;
   }
 
@@ -255,13 +321,19 @@ async function ingestMovie(s3, tmdbId, qualityMode) {
 
   try {
     for (const item of wanted) {
-      const srcPath = path.join(workDir, `source_${item.qKey}.mkv`);
       const hlsDir = path.join(workDir, `hls_${item.qKey}`);
-      console.log(`  [${item.qKey}] Downloading source...`);
-      await downloadFile(item.rawUrl, srcPath);
-      console.log(`  [${item.qKey}] Packaging HLS fMP4 segments...`);
-      await packageHls(srcPath, hlsDir, item.isHevc);
-      try { fs.unlinkSync(srcPath); } catch {}
+      console.log(`  [${item.qKey}] Source: ${item.label || item.rawUrl.slice(0, 80)}`);
+      if (item.isHls) {
+        console.log(`  [${item.qKey}] Packaging HLS directly from stream...`);
+        await packageHls(item.rawUrl, hlsDir, item.isHevc, item.headers);
+      } else {
+        const srcPath = path.join(workDir, `source_${item.qKey}.mkv`);
+        console.log(`  [${item.qKey}] Downloading source...`);
+        await downloadFile(item.rawUrl, srcPath);
+        console.log(`  [${item.qKey}] Packaging HLS fMP4 segments...`);
+        await packageHls(srcPath, hlsDir, item.isHevc);
+        try { fs.unlinkSync(srcPath); } catch {}
+      }
       const r2Prefix = `movies/${tmdbId}/${item.qKey}`;
       await uploadDirectory(s3, hlsDir, r2Prefix);
       entry.streams[item.qKey] = `${R2_PUBLIC_URL}/${r2Prefix}/master.m3u8`;
@@ -295,7 +367,7 @@ async function main() {
 
   for (const id of ids) {
     try {
-      await ingestMovie(s3, id, opts.quality);
+      await ingestMovie(s3, id, opts.quality, opts.source);
     } catch (err) {
       console.error(`  Failed ingest for ${id}:`, err.message);
     }
