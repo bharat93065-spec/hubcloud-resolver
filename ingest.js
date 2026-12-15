@@ -53,9 +53,10 @@ const R2_BUCKET = process.env.R2_BUCKET || "4movie-cdn";
 const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
 
 function parseArgs(argv) {
-  const opts = { ids: [], trending: false, limit: 20, quality: "both", source: "movy" };
+  const opts = { ids: [], trending: false, limit: 20, quality: "both", source: "movy", force: false };
   for (const arg of argv.slice(2)) {
     if (arg === "--trending") opts.trending = true;
+    else if (arg === "--force") opts.force = true;
     else if (arg.startsWith("--limit=")) opts.limit = Math.max(1, parseInt(arg.slice(8), 10) || 20);
     else if (arg.startsWith("--quality=")) opts.quality = arg.slice(10).toLowerCase();
     else if (arg.startsWith("--source=")) opts.source = arg.slice(9).toLowerCase();
@@ -469,7 +470,16 @@ async function resolveStreamsForMovie(tmdbId, title, year, qualityMode, sourceMo
   return wanted;
 }
 
-async function ingestMovie(s3, tmdbId, qualityMode, sourceMode) {
+async function ingestMovie(s3, tmdbId, qualityMode, sourceMode, force = false) {
+  const existingCatalog = await loadCatalog(s3);
+  const existingEntry = existingCatalog[String(tmdbId)];
+  const need4k = (qualityMode === "both" || qualityMode === "4k") && (force || !existingEntry?.streams?.["4k"]);
+  const need1080 = (qualityMode === "both" || qualityMode === "1080p") && (force || !existingEntry?.streams?.["1080p"]);
+  if (!need4k && !need1080) {
+    console.log(`\n=== Skipping [${tmdbId}] ${existingEntry?.title || ""} (already in R2 catalog) ===`);
+    return;
+  }
+
   const tmdbRes = await fetch(`https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${encodeURIComponent(TMDB_API_KEY)}`);
   if (!tmdbRes.ok) throw new Error(`TMDB lookup failed for ${tmdbId}: ${tmdbRes.status}`);
   const movie = await tmdbRes.json();
@@ -477,9 +487,10 @@ async function ingestMovie(s3, tmdbId, qualityMode, sourceMode) {
   const year = String(movie.release_date || "").slice(0, 4);
   console.log(`\n=== Ingesting [${tmdbId}] ${title} (${year}) [source=${sourceMode}] ===`);
 
-  const wanted = await resolveStreamsForMovie(tmdbId, title, year, qualityMode, sourceMode);
+  const targetQuality = need4k && need1080 ? "both" : need4k ? "4k" : "1080p";
+  const wanted = await resolveStreamsForMovie(tmdbId, title, year, targetQuality, sourceMode);
   if (!wanted.length) {
-    console.warn(`  Skipping ${tmdbId}: no streams found for quality="${qualityMode}".`);
+    console.warn(`  Skipping ${tmdbId}: no streams found for quality="${targetQuality}".`);
     return;
   }
 
@@ -533,21 +544,25 @@ async function main() {
 
   let ids = [...opts.ids];
   if (opts.trending) {
-    const tr = await fetch(`https://api.themoviedb.org/3/trending/movie/week?api_key=${encodeURIComponent(TMDB_API_KEY)}`);
-    const trData = await tr.json();
-    const trendingIds = (trData.results || []).slice(0, opts.limit).map((m) => String(m.id));
-    ids.push(...trendingIds);
+    for (let page = 1; ids.length < opts.limit && page <= 15; page++) {
+      const tr = await fetch(`https://api.themoviedb.org/3/trending/movie/week?api_key=${encodeURIComponent(TMDB_API_KEY)}&page=${page}`);
+      const trData = await tr.json();
+      const pageIds = (trData.results || []).map((m) => String(m.id));
+      if (!pageIds.length) break;
+      ids.push(...pageIds);
+    }
+    ids = ids.slice(0, opts.limit);
   }
   ids = [...new Set(ids)];
 
   if (!ids.length) {
-    console.log("Usage: node ingest.js <tmdbId> [--quality=4k|1080p|both]  OR  node ingest.js --trending [--limit=20]");
+    console.log("Usage: node ingest.js <tmdbId> [--quality=4k|1080p|both] [--force]  OR  node ingest.js --trending [--limit=20]");
     process.exit(1);
   }
 
   for (const id of ids) {
     try {
-      await ingestMovie(s3, id, opts.quality, opts.source);
+      await ingestMovie(s3, id, opts.quality, opts.source, opts.force);
     } catch (err) {
       console.error(`  Failed ingest for ${id}:`, err.message);
     }
