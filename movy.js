@@ -22,6 +22,23 @@ var DEFAULT_HEADERS = {
 
 var MAGIC_HEADER = [109, 118, 109, 49]; // "mvm1"
 
+var _undici = null;
+var _proxyDispatcher = null;
+var _proxyInitDone = false;
+function getProxyDispatcher() {
+    if (!_proxyInitDone) {
+        _proxyInitDone = true;
+        try {
+            _undici = require('undici');
+            var _proxyUrl = process.env.MOVY_PROXY || process.env.PROTECTOR_PROXY || '';
+            if (_proxyUrl && _undici.ProxyAgent) {
+                _proxyDispatcher = new _undici.ProxyAgent(_proxyUrl);
+            }
+        } catch (_) {}
+    }
+    return _proxyDispatcher;
+}
+
 async function fetchWithTimeout(url, options, timeoutMs) {
     timeoutMs = timeoutMs || 2800;
     var timer;
@@ -32,8 +49,12 @@ async function fetchWithTimeout(url, options, timeoutMs) {
     });
 
     try {
+        var dispatcher = getProxyDispatcher();
+        var useProxy = dispatcher && /wecollege\.net/i.test(String(url));
+        var fetchFn = (useProxy && _undici && _undici.fetch) ? _undici.fetch : fetch;
+        var fetchOpts = useProxy ? Object.assign({}, options || {}, { dispatcher: dispatcher }) : options;
         var res = await Promise.race([
-            fetch(url, options),
+            fetchFn(url, fetchOpts),
             timeoutPromise
         ]);
         clearTimeout(timer);
