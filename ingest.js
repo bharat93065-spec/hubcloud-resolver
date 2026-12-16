@@ -53,11 +53,12 @@ const R2_BUCKET = process.env.R2_BUCKET || "4movie-cdn";
 const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || "").replace(/\/+$/, "");
 
 function parseArgs(argv) {
-  const opts = { ids: [], trending: false, limit: 20, quality: "both", source: "movy", force: false };
+  const opts = { ids: [], trending: false, limit: 20, quality: "both", source: "movy", force: false, concurrency: 3 };
   for (const arg of argv.slice(2)) {
     if (arg === "--trending") opts.trending = true;
     else if (arg === "--force") opts.force = true;
     else if (arg.startsWith("--limit=")) opts.limit = Math.max(1, parseInt(arg.slice(8), 10) || 20);
+    else if (arg.startsWith("--concurrency=")) opts.concurrency = Math.max(1, Math.min(12, parseInt(arg.slice(14), 10) || 3));
     else if (arg.startsWith("--quality=")) opts.quality = arg.slice(10).toLowerCase();
     else if (arg.startsWith("--source=")) opts.source = arg.slice(9).toLowerCase();
     else if (/^\d+$/.test(arg)) opts.ids.push(arg);
@@ -315,7 +316,7 @@ function startLocalDohRelay(headers) {
   });
 }
 
-async function tryMirrorFmp4HlsToR2(s3, item, r2Prefix) {
+async function tryMirrorFmp4HlsToR2(s3, item, r2Prefix, concurrency = 3) {
   let plUrl = item.rawUrl;
   let plText = (await fetchDohWithRetry(plUrl, item.headers)).toString("utf8");
   if (!plText.includes("#EXTM3U")) throw new Error("Invalid m3u8 playlist");
@@ -386,10 +387,10 @@ async function tryMirrorFmp4HlsToR2(s3, item, r2Prefix) {
   let idx = 0;
   let uploaded = 0;
   let skipped = 0;
-  const concurrency = 6;
+  const workerCount = Math.max(1, Number(concurrency) || 3);
   const startMs = Date.now();
 
-  const workers = Array.from({ length: concurrency }, async () => {
+  const workers = Array.from({ length: workerCount }, async () => {
     while (idx < segments.length) {
       const seg = segments[idx++];
       const key = `${r2Prefix}/${seg.name}`;
@@ -499,7 +500,7 @@ async function resolveStreamsForMovie(tmdbId, title, year, qualityMode, sourceMo
   return wanted;
 }
 
-async function ingestMovie(s3, tmdbId, qualityMode, sourceMode, force = false) {
+async function ingestMovie(s3, tmdbId, qualityMode, sourceMode, force = false, concurrency = 3) {
   const existingCatalog = await loadCatalog(s3);
   const existingEntry = existingCatalog[String(tmdbId)];
   const need4k = (qualityMode === "both" || qualityMode === "4k") && (force || !existingEntry?.streams?.["4k"]);
@@ -534,7 +535,7 @@ async function ingestMovie(s3, tmdbId, qualityMode, sourceMode, force = false) {
       const r2Prefix = `movies/${tmdbId}/${item.qKey}`;
       console.log(`  [${item.qKey}] Source: ${item.label || item.rawUrl.slice(0, 80)}`);
       if (item.isHls) {
-        const mirrored = await tryMirrorFmp4HlsToR2(s3, item, r2Prefix);
+        const mirrored = await tryMirrorFmp4HlsToR2(s3, item, r2Prefix, concurrency);
         if (!mirrored) {
           const hlsDir = path.join(workDir, `hls_${item.qKey}`);
           console.log(`  [${item.qKey}] Packaging HLS via local DoH relay + ffmpeg...`);
@@ -591,7 +592,7 @@ async function main() {
 
   for (const id of ids) {
     try {
-      await ingestMovie(s3, id, opts.quality, opts.source, opts.force);
+      await ingestMovie(s3, id, opts.quality, opts.source, opts.force, opts.concurrency);
     } catch (err) {
       console.error(`  Failed ingest for ${id}:`, err.message);
     }
