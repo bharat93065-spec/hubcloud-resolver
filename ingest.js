@@ -17,7 +17,7 @@ const path = require("path");
 const http = require("http");
 const https = require("https");
 const { spawn } = require("child_process");
-const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
+const { S3Client, PutObjectCommand, GetObjectCommand, ListObjectsV2Command } = require("@aws-sdk/client-s3");
 const movy = require("./movy");
 
 // Load local .env if present
@@ -247,7 +247,7 @@ function pickMovyStream(streams, targetQuality) {
   return matches[0] || null;
 }
 
-async function fetchDohWithRetry(url, headers, retries = 3) {
+async function fetchDohWithRetry(url, headers, retries = 6) {
   let lastErr;
   for (let i = 0; i < retries; i++) {
     try {
@@ -258,10 +258,27 @@ async function fetchDohWithRetry(url, headers, retries = 3) {
       return await res.buffer();
     } catch (err) {
       lastErr = err;
-      if (i < retries - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+      if (i < retries - 1) await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
     }
   }
   throw lastErr;
+}
+
+async function listExistingR2Keys(s3, prefix) {
+  const existing = new Set();
+  let token;
+  do {
+    const res = await s3.send(new ListObjectsV2Command({
+      Bucket: R2_BUCKET,
+      Prefix: `${prefix}/`,
+      ContinuationToken: token,
+    }));
+    for (const obj of res.Contents || []) {
+      if (obj.Key && obj.Size > 0) existing.add(obj.Key);
+    }
+    token = res.IsTruncated ? res.NextContinuationToken : undefined;
+  } while (token);
+  return existing;
 }
 
 function startLocalDohRelay(headers) {
@@ -351,28 +368,40 @@ async function tryMirrorFmp4HlsToR2(s3, item, r2Prefix) {
   if (!segments.length) return false;
 
   console.log(`  [${item.qKey}] Direct fMP4 HLS mirror (${segments.length} segments) -> r2://${R2_BUCKET}/${r2Prefix}/`);
-  const initBuf = await fetchDohWithRetry(initUrl, item.headers);
-  await s3.send(new PutObjectCommand({
-    Bucket: R2_BUCKET,
-    Key: `${r2Prefix}/init.mp4`,
-    Body: initBuf,
-    ContentType: "video/mp4",
-    CacheControl: "public, max-age=31536000, immutable",
-  }));
+  const existingKeys = await listExistingR2Keys(s3, r2Prefix);
+  const initKey = `${r2Prefix}/init.mp4`;
+  let totalBytes = 0;
+  if (!existingKeys.has(initKey)) {
+    const initBuf = await fetchDohWithRetry(initUrl, item.headers);
+    totalBytes += initBuf.length;
+    await s3.send(new PutObjectCommand({
+      Bucket: R2_BUCKET,
+      Key: initKey,
+      Body: initBuf,
+      ContentType: "video/mp4",
+      CacheControl: "public, max-age=31536000, immutable",
+    }));
+  }
 
   let idx = 0;
   let uploaded = 0;
-  let totalBytes = initBuf.length;
+  let skipped = 0;
   const concurrency = 6;
   const startMs = Date.now();
 
   const workers = Array.from({ length: concurrency }, async () => {
     while (idx < segments.length) {
       const seg = segments[idx++];
+      const key = `${r2Prefix}/${seg.name}`;
+      if (existingKeys.has(key)) {
+        skipped++;
+        uploaded++;
+        continue;
+      }
       const buf = await fetchDohWithRetry(seg.url, item.headers);
       await s3.send(new PutObjectCommand({
         Bucket: R2_BUCKET,
-        Key: `${r2Prefix}/${seg.name}`,
+        Key: key,
         Body: buf,
         ContentType: "video/iso.segment",
         CacheControl: "public, max-age=31536000, immutable",
@@ -384,7 +413,7 @@ async function tryMirrorFmp4HlsToR2(s3, item, r2Prefix) {
         const pct = ((uploaded / segments.length) * 100).toFixed(1);
         const elapsedSec = Math.max(1, (Date.now() - startMs) / 1000);
         const rate = (totalBytes / 1048576 / elapsedSec).toFixed(2);
-        console.log(`  [${item.qKey}] ${uploaded}/${segments.length} segments (${pct}%) - ${mb} MB @ ${rate} MB/s`);
+        console.log(`  [${item.qKey}] ${uploaded}/${segments.length} segments (${pct}%, skipped=${skipped}) - ${mb} MB @ ${rate} MB/s`);
       }
     }
   });

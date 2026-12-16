@@ -68,6 +68,12 @@ async function dohFetch(urlStr, options, timeoutMs, redirects) {
     var agent = parsed.protocol === 'https:' ? _httpsAgent : _httpAgent;
 
     return new Promise(function(resolve, reject) {
+        var settled = false;
+        function fail(err) {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        }
         var reqOpts = {
             method: (options && options.method) || 'GET',
             headers: Object.assign({}, (options && options.headers) || {}),
@@ -85,11 +91,15 @@ async function dohFetch(urlStr, options, timeoutMs, redirects) {
             if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects > 0) {
                 res.resume();
                 var nextUrl = new URL(res.headers.location, urlStr).toString();
-                return dohFetch(nextUrl, options, timeoutMs, redirects - 1).then(resolve, reject);
+                return dohFetch(nextUrl, options, timeoutMs, redirects - 1).then(function(r) {
+                    if (!settled) { settled = true; resolve(r); }
+                }, fail);
             }
             var chunks = [];
             res.on('data', function(c) { chunks.push(c); });
             res.on('end', function() {
+                if (settled) return;
+                settled = true;
                 var buf = Buffer.concat(chunks);
                 var hdrs = res.headers || {};
                 resolve({
@@ -102,10 +112,16 @@ async function dohFetch(urlStr, options, timeoutMs, redirects) {
                     json: async function() { return JSON.parse(buf.toString('utf8')); }
                 });
             });
-            res.on('error', reject);
+            res.on('error', fail);
+        });
+        req.on('socket', function(sock) {
+            if (sock && !sock.__dohErrHooked) {
+                sock.__dohErrHooked = true;
+                sock.on('error', fail);
+            }
         });
         req.on('timeout', function() { req.destroy(new Error('Request timeout (' + (timeoutMs || 15000) + 'ms)')); });
-        req.on('error', reject);
+        req.on('error', fail);
         req.end();
     });
 }
